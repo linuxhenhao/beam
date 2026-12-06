@@ -108,6 +108,35 @@ impl BeamPaths {
         self.root.join("schedules-output")
     }
 
+    /// Directory for authoritative schedule control records (configuration,
+    /// pause/delete intent, active run and settled run ids).
+    pub fn schedule_controls_dir(&self) -> PathBuf {
+        self.state_dir().join("schedule-controls")
+    }
+
+    /// One control record per schedule task id.
+    pub fn schedule_control_json(&self, task_id: &str) -> PathBuf {
+        self.schedule_controls_dir()
+            .join(format!("{}.json", encode_id_segment(task_id)))
+    }
+
+    /// Directory for durable schedule run history, including terminal output
+    /// and settlement evidence.
+    pub fn schedule_runs_dir(&self) -> PathBuf {
+        self.state_dir().join("schedule-runs")
+    }
+
+    pub fn schedule_run_json(&self, run_id: &str) -> PathBuf {
+        self.schedule_runs_dir()
+            .join(format!("{}.json", encode_id_segment(run_id)))
+    }
+
+    /// Stable per-run output file used for Local delivery.
+    pub fn schedule_run_output_path(&self, run_id: &str) -> PathBuf {
+        self.schedule_runs_dir()
+            .join(format!("{}.output.md", encode_id_segment(run_id)))
+    }
+
     pub fn runtime_state_json(&self) -> PathBuf {
         self.run_dir().join("daemon.json")
     }

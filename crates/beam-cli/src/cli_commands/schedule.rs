@@ -58,6 +58,20 @@ fn print_task(task: &Value) {
         display,
         prompt
     );
+    if let Some(run_id) = task.get("lastRunId").and_then(Value::as_str) {
+        let execution = task
+            .pointer("/lastExecution/state")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let delivery = task
+            .pointer("/lastDelivery/state")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        println!(
+            "    run {} | execution {} | delivery {}",
+            run_id, execution, delivery
+        );
+    }
 }
 
 async fn list_schedules(paths: &BeamPaths) -> Result<()> {
@@ -318,26 +332,32 @@ async fn run_schedule(paths: &BeamPaths, rest: &[String]) -> Result<()> {
     let Some(id) = find_id(rest) else {
         bail!("Usage: beam schedule run <scheduleId>");
     };
+    let request_id = format!(
+        "cli-{}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id()
+    );
     let api = api_client(paths).await?;
     let resp = api
-        .post(format!("{}/api/schedules/{}/run", api.base(), id))
+        .post(format!("{}/api/schedules/{}/runs", api.base(), id))
+        .json(&serde_json::json!({ "requestId": request_id }))
         .send()
         .await?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if status == reqwest::StatusCode::NOT_IMPLEMENTED {
+    let value = send_json(resp).await?;
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
         bail!(
-            "schedule run is not supported until PR7 (claimed runs and terminal settlement): {body}"
+            "schedule run was not claimed: {}",
+            serde_json::to_string(&value)?
         );
     }
-    if !status.is_success() {
-        bail!("daemon returned {status}: {body}");
-    }
-    if body.trim().is_empty() {
-        println!("{{}}");
-    } else {
-        println!("{body}");
-    }
+    let run_id = value
+        .get("runId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("daemon response missing runId: {value}"))?;
+    println!("{run_id}");
     Ok(())
 }
 

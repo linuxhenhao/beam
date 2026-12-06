@@ -276,6 +276,88 @@ async fn attempt_resume_sidecar_tracks_ready_state_and_key_is_stable() {
     maybe_remove_dir(&paths.root().to_path_buf());
 }
 
+fn schedule_turn(session_id: &str, turn_id: &str) -> beam_core::TurnRecord {
+    beam_core::TurnRecord::new(
+        session_id,
+        turn_id,
+        beam_core::TurnOrigin::Schedule,
+        beam_core::TurnReplyContext {
+            lark_app_id: "local".to_string(),
+            chat_id: "local".to_string(),
+            root_message_id: Some("local".to_string()),
+            quote_message_id: None,
+            sender_open_id: None,
+            owner_fallback_open_id: None,
+            scope: SessionScope::Chat,
+            chat_type: None,
+        },
+    )
+}
+
+#[tokio::test]
+async fn exact_turn_wait_ignores_a_different_recent_final_and_keeps_late_result() {
+    let paths = temp_paths("await-exact-turn");
+    maybe_remove_dir(&paths.root().to_path_buf());
+    let state = make_state(paths.clone(), HashMap::new());
+    let mut session = make_session("schedule-session");
+    session.lark_app_id = "local".to_string();
+    session.chat_id = "local".to_string();
+    session.status = SessionStatus::Active;
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(session.session_id.clone(), session.clone());
+
+    let turn_a = schedule_turn(&session.session_id, "turn-a");
+    let mut turn_b = schedule_turn(&session.session_id, "turn-b");
+    turn_b.set_execution(beam_core::TurnExecutionState::OutputReady);
+    turn_b.execution_output = Some("B output".to_string());
+    beam_core::write_turn_record(&paths, &turn_a).unwrap();
+    beam_core::write_turn_record(&paths, &turn_b).unwrap();
+    {
+        let mut sessions = state.sessions.lock().await;
+        let session = sessions.get_mut("schedule-session").unwrap();
+        session.last_final_output = Some("B output".to_string());
+        session.last_final_output_turn_id = Some("turn-b".to_string());
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+    let completion = await_turn_completion(&state, "schedule-session", "turn-a", deadline, None)
+        .await
+        .expect("wait for turn A");
+    assert!(
+        matches!(completion.execution, beam_core::RunExecutionState::Timeout),
+        "{:?}",
+        completion.execution
+    );
+    assert_ne!(completion.output.as_deref(), Some("B output"));
+
+    // A late result for A is still traceable and becomes the exact-turn output.
+    crate::turn_runtime::mark_turn_output_ready(
+        &state,
+        "schedule-session",
+        "turn-a",
+        Some("A output"),
+    )
+    .await
+    .expect("mark late output");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let completion = await_turn_completion(&state, "schedule-session", "turn-a", deadline, None)
+        .await
+        .expect("late completion");
+    assert!(matches!(
+        completion.execution,
+        beam_core::RunExecutionState::OutputReady { .. }
+    ));
+    assert_eq!(completion.output.as_deref(), Some("A output"));
+    assert!(matches!(
+        completion.delivery,
+        beam_core::RunDeliveryState::NotRequired
+    ));
+    maybe_remove_dir(&paths.root().to_path_buf());
+}
+
 #[tokio::test]
 async fn attempt_resume_waits_for_inflight_entry_to_become_ready() {
     let paths = temp_paths("attempt-resume-ready-wait");
@@ -615,6 +697,7 @@ async fn create_session_internal_populates_bot_identity() {
         owner_open_id: None,
         locale: None,
         adopted_from: None,
+        backend_override: None,
     };
 
     let summary = create_session_internal(&state, spec)

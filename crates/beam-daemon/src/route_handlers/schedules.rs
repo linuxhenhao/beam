@@ -1,8 +1,10 @@
 use super::*;
 use beam_core::{
-    CreateTaskInput, LegacyImportInput, ScheduleStoreError, ScheduleTaskUpdate, create_task,
-    get_task, import_legacy_task, inspect_schedule_store, remove_task, update_task,
+    ClaimOutcome, CreateTaskInput, LegacyImportInput, ScheduleStoreError, ScheduleTaskUpdate,
+    create_task, get_task, import_legacy_task, inspect_schedule_store, remove_task, update_task,
 };
+use serde::Deserialize;
+use std::sync::Arc;
 
 fn schedule_error(err: ScheduleStoreError) -> (StatusCode, String) {
     let status = match &err {
@@ -101,18 +103,78 @@ pub(crate) async fn import_legacy_schedule_api(
     Ok((StatusCode::CREATED, Json(value)))
 }
 
-/// Placeholder for the PR7 run contract. It is deliberately explicit so
-/// callers never mistake an accepted request for a scheduled execution.
-pub(crate) async fn run_schedule_unsupported(
-    AxumPath(id): AxumPath<String>,
-) -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(serde_json::json!({
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunScheduleRequest {
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+fn run_json(outcome: &ClaimOutcome) -> Result<Value, (StatusCode, String)> {
+    match outcome {
+        ClaimOutcome::Claimed(result) | ClaimOutcome::Existing(result) => {
+            let status = if matches!(outcome, ClaimOutcome::Claimed(_)) {
+                "claimed"
+            } else {
+                "existing"
+            };
+            serde_json::to_value(serde_json::json!({
+                "ok": true,
+                "status": status,
+                "taskId": result.run.task_id,
+                "runId": result.run.run_id,
+                "sessionId": result.run.session_id,
+                "turnId": result.run.turn_id,
+                "scheduledFor": result.run.scheduled_for,
+            }))
+            .map_err(internal_error)
+        }
+        ClaimOutcome::Blocked(blocked) => serde_json::to_value(serde_json::json!({
             "ok": false,
-            "error": "run_unsupported",
-            "scheduleId": id,
-            "message": "schedule run is not supported until PR7 (claimed runs and terminal settlement)",
-        })),
-    )
+            "reason": blocked.reason,
+            "activeRunId": blocked.active_run_id,
+            "runId": blocked.run_id,
+        }))
+        .map_err(internal_error),
+    }
+}
+
+pub(crate) async fn run_schedule_api(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<RunScheduleRequest>>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    let request_id = body
+        .and_then(|Json(body)| body.request_id)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let executor: Arc<dyn ScheduleExecutor> = Arc::new(LiveScheduleExecutor);
+    let outcome = start_manual_run(&state, executor, &id, &request_id, Utc::now())
+        .await
+        .map_err(internal_error)?;
+    let status = match &outcome {
+        ClaimOutcome::Claimed(_) | ClaimOutcome::Existing(_) => StatusCode::ACCEPTED,
+        ClaimOutcome::Blocked(blocked) => match blocked.reason.as_str() {
+            "missing_task" | "deleted" => StatusCode::NOT_FOUND,
+            _ => StatusCode::CONFLICT,
+        },
+    };
+    Ok((status, Json(run_json(&outcome)?)))
+}
+
+pub(crate) async fn get_schedule_run_api(
+    State(state): State<AppState>,
+    AxumPath((id, run_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let run = beam_core::get_run(&state.paths, &run_id)
+        .map_err(schedule_error)?
+        .filter(|run| run.task_id == id)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("schedule {id} run {run_id} not found"),
+            )
+        })?;
+    let value = serde_json::to_value(run).map_err(internal_error)?;
+    Ok(Json(value))
 }

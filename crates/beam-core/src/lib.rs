@@ -11,6 +11,7 @@ pub mod paths;
 pub mod permissions;
 pub mod persist;
 pub mod schedule_parser;
+pub mod schedule_run_store;
 pub mod schedule_store;
 pub mod session;
 pub mod triggers;
@@ -63,6 +64,13 @@ pub use permissions::{
     is_owner,
 };
 pub use schedule_parser::{ParsedNaturalSchedule, parse_natural_schedule, parse_schedule};
+pub use schedule_run_store::{
+    ClaimBlocked, ClaimOutcome, ClaimRequest, ClaimResult, ClaimTrigger, FrozenExecutionConfig,
+    RunDeliveryState, RunExecutionState, RunSettlement, RunTrigger, ScheduleControl, ScheduleRun,
+    SettlementOutcome, SettlementState, automatic_run_id, claim_run, get_control, get_run,
+    list_controls, manual_run_id, mark_run_spawned, reconcile_control_and_map, save_local_output,
+    settle_run_if_current,
+};
 pub use schedule_store::{
     CreateTaskInput, LegacyImportInput, LegacyScheduleRecord, ParsedSchedule, ParsedScheduleKind,
     ScheduleChatType, ScheduleDeliver, ScheduleRepeat, ScheduleStoreError, ScheduleStoreInspection,

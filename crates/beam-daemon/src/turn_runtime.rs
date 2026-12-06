@@ -106,6 +106,33 @@ pub(crate) async fn mark_turn_dispatch(
     persist_turn(state, &record).await
 }
 
+/// Record attributed adapter output (or an explicit final declaration) for
+/// exactly one turn. This is the durable execution signal; delivery is a
+/// separate state tracked by the publication ledger.
+pub(crate) async fn mark_turn_output_ready(
+    state: &AppState,
+    session_id: &str,
+    turn_id: &str,
+    output: Option<&str>,
+) -> Result<()> {
+    let paths = state.paths.clone();
+    let session_id = session_id.to_string();
+    let turn_id = turn_id.to_string();
+    let output = output.map(str::to_string);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let Some(mut record) = beam_core::read_turn_record(&paths, &session_id, &turn_id)? else {
+            return Ok(());
+        };
+        record.set_execution(beam_core::TurnExecutionState::OutputReady);
+        if let Some(output) = output {
+            record.execution_output = Some(output);
+        }
+        beam_core::write_turn_record(&paths, &record)
+    })
+    .await??;
+    Ok(())
+}
+
 pub(crate) async fn project_input_turn(
     state: &AppState,
     session_id: &str,

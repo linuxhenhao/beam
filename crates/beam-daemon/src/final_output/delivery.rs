@@ -548,6 +548,20 @@ pub(crate) async fn handle_final_output_request(
             }
         };
         let effective_publication_id = publication.publication_id.clone();
+        if response_kind == ResponseKind::Final
+            && let Err(err) = crate::turn_runtime::mark_turn_output_ready(
+                state,
+                session_id,
+                &turn_id,
+                Some(&req.content),
+            )
+            .await
+        {
+            warn!(
+                "failed to record explicit output-ready turn {} for {}: {}",
+                turn_id, session_id, err
+            );
+        }
         let should_run = matches!(
             publication.main.state,
             super::ledger::DeliveryState::Prepared

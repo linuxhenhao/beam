@@ -122,7 +122,7 @@ async fn schedule_http_and_core_share_canonical_map_and_idempotency() {
 }
 
 #[tokio::test]
-async fn legacy_content_request_is_rejected_and_run_is_explicitly_unsupported() {
+async fn legacy_content_request_is_rejected_and_missing_run_is_not_found() {
     let paths = temp_paths("schedule-content");
     maybe_remove_dir(&paths.root().to_path_buf());
     let state = make_state(paths.clone(), HashMap::new());
@@ -140,10 +140,16 @@ async fn legacy_content_request_is_rejected_and_run_is_explicitly_unsupported() 
     );
     assert!(!paths.schedules_json().exists());
 
-    let (status, Json(run)) = run_schedule_unsupported(AxumPath("shared-task".to_string())).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(run["error"], "run_unsupported");
-    assert!(run["message"].as_str().unwrap().contains("PR7"));
+    let (status, Json(run)) = run_schedule_api(
+        State(state.clone()),
+        AxumPath("shared-task".to_string()),
+        None,
+    )
+    .await
+    .expect("missing schedule returns a blocked response");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(run["ok"], false);
+    assert_eq!(run["reason"], "missing_task");
     let _ = std::fs::remove_dir_all(paths.root());
 }
 

@@ -20,6 +20,10 @@ pub struct TurnRecord {
     pub transcript_binding: Option<TranscriptBinding>,
     #[serde(default)]
     pub execution: TurnExecutionState,
+    /// Attributed adapter output or the explicit final declaration that made
+    /// this turn terminal. Kept separate from delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_output: Option<String>,
     #[serde(default)]
     pub created_at: DateTime<Utc>,
     #[serde(default)]
@@ -108,6 +112,7 @@ impl TurnRecord {
             input_generation: 0,
             transcript_binding: None,
             execution: TurnExecutionState::Running,
+            execution_output: None,
             created_at: now,
             updated_at: now,
         }

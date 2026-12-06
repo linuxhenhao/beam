@@ -688,7 +688,7 @@ Claude/Codex transcript 格式会变化。Rust 版应把 bridge 做成 adapter �
 | Rate buckets | `state/rate-buckets.json` | 新增，定期 30 秒落盘 |
 | Lark event dedupe | `state/recent-lark-events.json` | 新增，5 分钟窗口 |
 | Final output retry queue | `state/final-output-retries.json` | 新增，重启后恢复未完成的 final output 投递 |
-| Schedule tasks | `schedules.json` | canonical task map（按 task id 索引），daemon scheduler loop 按 next_run_at 触发；legacy array 不改写，显式导入时原样归档到 `schedules.legacy.json` |
+| Schedule tasks | `schedules.json` | canonical task map 投影（按 task id 索引）；控制记录在 `state/schedule-controls/<task>.json`，运行记录在 `state/schedule-runs/<run>.json`；legacy array 不改写，显式导入时原样归档到 `schedules.legacy.json` |
 
 ### 已知限制
 
@@ -702,7 +702,7 @@ Claude/Codex transcript 格式会变化。Rust 版应把 bridge 做成 adapter �
 
 5. **Rate bucket 窗口精度**：定期 30 秒落盘可能导致极端情况下丢失最近 30 秒内的计数，窗口上限误差 ≤ 30 秒。不影响安全性。
 
-6. **Scheduler loop**：daemon 启动后每 30 秒扫描 canonical `schedules.json`，触发 `next_run_at` 到期的 enabled task。Once 类型执行后禁用，interval/cron 类型通过 `mark_run` 计算下一次。CLI 的 schedule CRUD 全部走 daemon HTTP API，不再本地写另一套数组格式；daemon 不可达时直接报错。legacy 数组不会被自动迁移，GET 返回 `migrationRequired` 与导入清单；显式导入必须补齐 schedule、prompt、workingDir、chatId 等字段，导入任务以 disabled 状态开始，原数组字节级归档。`beam schedule run` 与 HTTP run 路由在 PR7 前明确返回不支持，避免把入队误报为执行成功。
+6. **Scheduler loop 与运行结算**：daemon 每 30 秒扫描 control 记录，而不是直接改 map。自动运行身份是 task + task incarnation + 到期 UTC occurrence；手动运行身份是 task + incarnation + 稳定 request ID。claim 在共享写锁内依次写入 run `Prepared`、control 的 active run 引用、canonical map 投影，只有 control 已引用 run 才允许 spawn；孤立 Prepared run 不会执行。run 冻结 task revision、bot 的 backend/CLI/model/args、cwd、prompt、route 和 deliver，缓存 session/turn ID 并复用 `create_session_internal` 创建会话。等待使用精确 turn 的 durable 记录和该 turn 的 publication 状态，不使用“最近一次 final”。结算分 execution（output ready/failed/cancelled/timeout/unknown）与 delivery（not required/local saved/pending/delivered/partial/failed/unknown）：ownership release 只匹配 incarnation + active run + claim revision，repeat/next_run 投影还要求 task revision 未变化；Unknown delivery 保留 ownership 供人工审查，不会触发新的模型运行。Local 输出写到 `state/schedule-runs/<run>.output.md` 并记录 digest。PR8 之前 Cron 仍不自动推进。CLI 的 schedule CRUD 全部走 daemon HTTP API，`beam schedule run` 调用 `POST /api/schedules/{id}/runs` 并返回 run ID；daemon 不可达时直接报错。legacy 数组不会被自动迁移，GET 返回 `migrationRequired` 与导入清单；显式导入必须补齐 schedule、prompt、workingDir、chatId 等字段，导入任务以 disabled 状态开始，原数组字节级归档。
 
 ## 22. 初始建议
 

@@ -73,18 +73,20 @@ fn spawn_mock(
 }
 
 #[tokio::test]
-async fn run_reports_unsupported_without_success() {
+async fn run_posts_real_request_and_accepts_run_id() {
     let paths = temp_paths("run");
-    let (addr, _, handle) = spawn_mock(
-        501,
-        r#"{"ok":false,"error":"run_unsupported","message":"until PR7"}"#,
-    );
+    let (addr, captured, handle) = spawn_mock(202, r#"{"ok":true,"runId":"run-1"}"#);
     write_runtime(&paths, &addr);
-    let err = cmd_schedule(vec!["run".to_string(), "sched-1".to_string()], &paths)
+    cmd_schedule(vec!["run".to_string(), "sched-1".to_string()], &paths)
         .await
-        .expect_err("run must fail");
-    assert!(err.to_string().contains("PR7"), "{err}");
+        .expect("run should be accepted");
     handle.join().unwrap();
+    let request = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(
+        request.starts_with("POST /api/schedules/sched-1/runs"),
+        "{request}"
+    );
+    assert!(request.contains("\"requestId\""), "{request}");
     let _ = std::fs::remove_dir_all(paths.root());
 }
 

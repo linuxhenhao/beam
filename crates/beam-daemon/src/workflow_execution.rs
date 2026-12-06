@@ -412,6 +412,7 @@ async fn run_workflow_subagent_session(
             owner_open_id: None,
             locale: None,
             adopted_from: None,
+            backend_override: None,
         },
     )
     .await

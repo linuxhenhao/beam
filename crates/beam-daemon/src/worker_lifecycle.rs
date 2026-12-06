@@ -1,10 +1,6 @@
 use super::worker_health::{WORKER_READY_TIMEOUT, run_worker_ready_watchdog};
 use super::*;
 
-#[path = "worker_lifecycle_schedule.rs"]
-mod worker_lifecycle_schedule;
-pub(crate) use worker_lifecycle_schedule::execute_schedule_task;
-
 pub(crate) async fn spawn_worker(
     state: AppState,
     session: Session,
@@ -459,6 +455,19 @@ pub(crate) async fn spawn_worker(
                     else {
                         continue;
                     };
+                    if let Err(err) = crate::turn_runtime::mark_turn_output_ready(
+                        &state,
+                        &session_id_for_task,
+                        &turn_id,
+                        Some(&content),
+                    )
+                    .await
+                    {
+                        warn!(
+                            "failed to record output-ready turn {} for {}: {}",
+                            turn_id, session_id_for_task, err
+                        );
+                    }
                     if let Ok(Some(publication)) =
                         final_publication_for_turn(&state.paths, &session_id_for_task, &turn_id)
                             .await

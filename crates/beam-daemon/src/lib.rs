@@ -35,6 +35,7 @@ mod opencode_adopt_resolver;
 mod persistence;
 mod prompt;
 mod route_handlers;
+mod schedule_runtime;
 mod session_cards;
 mod session_creation;
 mod terminal_auth;
@@ -138,6 +139,7 @@ pub(crate) use opencode_adopt_resolver::*;
 pub(crate) use persistence::*;
 use reqwest::Client;
 pub(crate) use route_handlers::*;
+pub(crate) use schedule_runtime::*;
 use serde_json::Value;
 pub(crate) use session_cards::*;
 pub(crate) use session_creation::*;
@@ -681,8 +683,12 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
                 .patch(patch_schedule_api)
                 .delete(delete_schedule_api),
         )
-        .route("/api/schedules/{id}/run", post(run_schedule_unsupported))
-        .route("/api/schedules/{id}/runs", post(run_schedule_unsupported))
+        .route("/api/schedules/{id}/run", post(run_schedule_api))
+        .route("/api/schedules/{id}/runs", post(run_schedule_api))
+        .route(
+            "/api/schedules/{id}/runs/{run_id}",
+            get(get_schedule_run_api),
+        )
         .route("/sessions", post(create_session))
         .route("/sessions/{session_id}", get(get_session))
         .route("/sessions/{session_id}/input", post(send_input))
@@ -846,68 +852,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
 
     worker_health::spawn_worker_health_watchdog(state.clone());
 
-    // Schedule loop: periodically check schedules and trigger due tasks.
-    let schedule_paths = paths.clone();
-    let schedule_state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            let tasks = match beam_core::list_tasks(&schedule_paths) {
-                Ok(tasks) => tasks,
-                Err(_) => continue,
-            };
-            let now = chrono::Utc::now();
-            for task in &tasks {
-                if !task.enabled {
-                    continue;
-                }
-                let Some(next_run_at_str) = task.next_run_at.as_deref() else {
-                    continue;
-                };
-                let Ok(next_run_at) = chrono::DateTime::parse_from_rfc3339(next_run_at_str) else {
-                    continue;
-                };
-                let next_run_at = next_run_at.with_timezone(&chrono::Utc);
-                if next_run_at > now {
-                    continue;
-                }
-                // Task is due: execute it.
-                info!("schedule: triggering task {} ({})", task.id, task.name);
-                let state = schedule_state.clone();
-                let task_id = task.id.clone();
-                let task_prompt = task.prompt.clone();
-                let task_working_dir = task.working_dir.clone();
-                let task_chat_id = task.chat_id.clone();
-                let task_lark_app_id = task.lark_app_id.clone();
-                let task_root_message_id = task.root_message_id.clone();
-                let task_scope = task.scope.clone();
-                let task_chat_type = task.chat_type.clone();
-                let task_name = task.name.clone();
-                let paths = schedule_paths.clone();
-                tokio::spawn(async move {
-                    let result = execute_schedule_task(
-                        &state,
-                        &task_id,
-                        &task_prompt,
-                        &task_working_dir,
-                        &task_chat_id,
-                        task_lark_app_id.as_deref(),
-                        task_root_message_id.as_deref(),
-                        task_scope.as_deref(),
-                        task_chat_type.as_ref(),
-                        &task_name,
-                    )
-                    .await;
-                    let success = result.is_ok();
-                    let error = result.as_ref().err().map(|e| e.to_string());
-                    let _ = beam_core::mark_run(&paths, &task_id, success, error.as_deref(), None);
-                    if let Err(err) = result {
-                        warn!("schedule task {} failed: {}", task_id, err);
-                    }
-                });
-            }
-        }
-    });
+    spawn_schedule_loop(state.clone());
 
     let app = Router::new()
         .merge(protected_dashboard)

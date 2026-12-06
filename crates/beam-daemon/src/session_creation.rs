@@ -18,6 +18,7 @@ pub(crate) struct SessionCreateSpec {
     pub(crate) owner_open_id: Option<String>,
     pub(crate) locale: Option<String>,
     pub(crate) adopted_from: Option<AdoptedFrom>,
+    pub(crate) backend_override: Option<BackendKind>,
 }
 
 pub(crate) fn next_session_turn_id() -> String {
@@ -59,6 +60,7 @@ pub(crate) fn build_session_create_spec_from_bot(
         owner_open_id,
         locale,
         adopted_from,
+        backend_override: None,
     }
 }
 
@@ -97,6 +99,7 @@ pub(crate) fn build_session_create_spec_from_pending(
         owner_open_id,
         locale,
         adopted_from,
+        backend_override: None,
     }
 }
 
@@ -153,6 +156,7 @@ pub(crate) fn build_direct_create_session_spec_from_bot(
         owner_open_id,
         locale,
         adopted_from,
+        backend_override: None,
     }
 }
 
@@ -162,14 +166,28 @@ pub(crate) async fn create_session_internal(
 ) -> Result<SessionSummary> {
     let session_id = Uuid::new_v4().to_string();
     let prompt_turn_id = (!spec.prompt.is_empty()).then(next_session_turn_id);
+    create_session_internal_with_ids(state, spec, session_id, prompt_turn_id).await
+}
+
+/// Same creation path as [`create_session_internal`], but with caller-owned
+/// session/turn ids so a schedule run can persist its claim before spawning.
+pub(crate) async fn create_session_internal_with_ids(
+    state: &AppState,
+    spec: SessionCreateSpec,
+    session_id: String,
+    prompt_turn_id: Option<String>,
+) -> Result<SessionSummary> {
     let strict_turn_attribution = beam_core::cli_specs::supports_turn_attribution(&spec.cli_id);
     // Resolve backend at create time (adopt → bot → daemon default); restore
     // only reads the persisted value.
-    let (backend_kind, herdr_session) = crate::backend::resolve_session_backend(
-        state,
-        &spec.lark_app_id,
-        spec.adopted_from.as_ref(),
-    );
+    let (backend_kind, herdr_session) = match spec.backend_override {
+        Some(backend) => (backend, None),
+        None => crate::backend::resolve_session_backend(
+            state,
+            &spec.lark_app_id,
+            spec.adopted_from.as_ref(),
+        ),
+    };
 
     // Resolve bot identity (skip for "local" sessions).
     let (bot_name, bot_open_id) = if spec.lark_app_id == "local" {
@@ -328,6 +346,196 @@ pub(crate) async fn await_session_final_output(
         } else {
             sleep.await;
         }
+    }
+}
+
+/// Result of waiting for one exact turn.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnCompletion {
+    pub execution: beam_core::RunExecutionState,
+    pub delivery: beam_core::RunDeliveryState,
+    pub output: Option<String>,
+}
+
+/// Wait for exactly `turn_id` to reach a terminal execution state, then read
+/// that turn's publication outcome. Unlike [`await_session_final_output`],
+/// another turn's recent final output is never accepted as completion.
+///
+/// Turn records and publication ledgers are read from disk on every poll so a
+/// lost notification cannot strand the waiter. A deadline returns a traceable
+/// timeout; the turn/run records are retained for late results.
+pub(crate) async fn await_turn_completion(
+    state: &AppState,
+    session_id: &str,
+    turn_id: &str,
+    deadline: tokio::time::Instant,
+    cancel_token: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<TurnCompletion> {
+    loop {
+        let paths = state.paths.clone();
+        let sid = session_id.to_string();
+        let tid = turn_id.to_string();
+        let record =
+            tokio::task::spawn_blocking(move || beam_core::read_turn_record(&paths, &sid, &tid))
+                .await??;
+        let Some(record) = record else {
+            anyhow::bail!("turn {} not found for session {}", turn_id, session_id);
+        };
+
+        let execution = effective_execution(&record);
+        if execution.is_terminal() {
+            let delivery = delivery_state_for_turn(state, session_id, turn_id).await;
+            if execution.is_unknown()
+                || delivery.is_unknown()
+                || delivery.is_settleable()
+                || matches!(execution, beam_core::RunExecutionState::Failed { .. })
+                || matches!(execution, beam_core::RunExecutionState::Cancelled)
+            {
+                return Ok(TurnCompletion {
+                    execution,
+                    delivery,
+                    output: record.execution_output.clone(),
+                });
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let (execution, delivery) = match execution {
+                beam_core::RunExecutionState::OutputReady { output_ref } => (
+                    beam_core::RunExecutionState::OutputReady { output_ref },
+                    beam_core::RunDeliveryState::Unknown {
+                        reason: "turn completed but delivery did not settle before the deadline"
+                            .to_string(),
+                    },
+                ),
+                other if other.is_terminal() => (
+                    other,
+                    beam_core::RunDeliveryState::Unknown {
+                        reason: "turn finished but delivery did not settle before the deadline"
+                            .to_string(),
+                    },
+                ),
+                _ => (
+                    beam_core::RunExecutionState::Timeout,
+                    beam_core::RunDeliveryState::Unknown {
+                        reason: "turn did not reach a terminal execution state before the deadline"
+                            .to_string(),
+                    },
+                ),
+            };
+            return Ok(TurnCompletion {
+                execution,
+                delivery,
+                output: record.execution_output.clone(),
+            });
+        }
+
+        let sleep = tokio::time::sleep(Duration::from_millis(200));
+        if let Some(token) = cancel_token {
+            tokio::select! {
+                _ = token.cancelled() => {
+                    return Ok(TurnCompletion {
+                        execution: beam_core::RunExecutionState::Unknown {
+                            reason: Some("turn wait cancelled".to_string()),
+                        },
+                        delivery: beam_core::RunDeliveryState::Unknown {
+                            reason: "turn wait cancelled".to_string(),
+                        },
+                        output: record.execution_output.clone(),
+                    });
+                }
+                _ = sleep => {}
+            }
+        } else {
+            sleep.await;
+        }
+    }
+}
+
+fn effective_execution(record: &beam_core::TurnRecord) -> beam_core::RunExecutionState {
+    match (&record.execution, &record.dispatch) {
+        (beam_core::TurnExecutionState::Failed { reason }, _) => {
+            beam_core::RunExecutionState::Failed {
+                reason: reason.clone(),
+            }
+        }
+        (beam_core::TurnExecutionState::Cancelled, _) => beam_core::RunExecutionState::Cancelled,
+        (beam_core::TurnExecutionState::Unknown { reason }, _) => {
+            beam_core::RunExecutionState::Unknown {
+                reason: reason.clone(),
+            }
+        }
+        (beam_core::TurnExecutionState::OutputReady, _) => {
+            beam_core::RunExecutionState::OutputReady { output_ref: None }
+        }
+        (beam_core::TurnExecutionState::Running, DispatchState::SubmitFailed { reason }) => {
+            beam_core::RunExecutionState::Failed {
+                reason: reason.clone(),
+            }
+        }
+        (beam_core::TurnExecutionState::Running, DispatchState::SubmitUnknown { reason }) => {
+            beam_core::RunExecutionState::Unknown {
+                reason: reason.clone(),
+            }
+        }
+        (beam_core::TurnExecutionState::Running, _) => beam_core::RunExecutionState::Running,
+    }
+}
+
+async fn delivery_state_for_turn(
+    state: &AppState,
+    session_id: &str,
+    turn_id: &str,
+) -> beam_core::RunDeliveryState {
+    match final_publication_for_turn(&state.paths, session_id, turn_id).await {
+        Ok(Some(publication)) => map_publication_delivery(&publication),
+        Ok(None) => {
+            let local = {
+                let sessions = state.sessions.lock().await;
+                sessions
+                    .get(session_id)
+                    .map(|session| session.lark_app_id == "local")
+                    .unwrap_or(false)
+            };
+            if local {
+                beam_core::RunDeliveryState::NotRequired
+            } else {
+                beam_core::RunDeliveryState::Pending
+            }
+        }
+        Err(_) => beam_core::RunDeliveryState::Unknown {
+            reason: "publication ledger read failed".to_string(),
+        },
+    }
+}
+
+fn map_publication_delivery(publication: &Publication) -> beam_core::RunDeliveryState {
+    match &publication.main.state {
+        DeliveryState::Confirmed { .. } => {
+            let has_errors = publication.attachments.iter().any(|step| {
+                !matches!(
+                    step.state,
+                    DeliveryState::Confirmed { .. } | DeliveryState::Prepared
+                )
+            });
+            if has_errors {
+                beam_core::RunDeliveryState::Partial {
+                    reason: Some("one or more attachments did not confirm".to_string()),
+                }
+            } else {
+                beam_core::RunDeliveryState::Delivered
+            }
+        }
+        DeliveryState::Unknown { reason } => beam_core::RunDeliveryState::Unknown {
+            reason: reason.clone(),
+        },
+        DeliveryState::Failed { reason } => beam_core::RunDeliveryState::Failed {
+            reason: reason.clone(),
+        },
+        DeliveryState::Prepared
+        | DeliveryState::InFlight
+        | DeliveryState::RetryableFailure { .. } => beam_core::RunDeliveryState::Pending,
     }
 }
 
