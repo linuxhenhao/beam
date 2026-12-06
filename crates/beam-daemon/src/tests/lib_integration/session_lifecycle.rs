@@ -1,32 +1,5 @@
 use super::*;
 
-#[test]
-fn schedule_create_appends_to_file() {
-    let tmp = std::env::temp_dir().join(format!("beam-sched-test-{}", uuid::Uuid::new_v4()));
-    let paths = BeamPaths::from_root(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
-
-    let task = serde_json::json!({
-        "scheduleId": "sched-1",
-        "content": "daily at 9am",
-        "createdAt": "2026-01-01T00:00:00Z",
-        "status": "active",
-    });
-    let schedules_path = paths.schedules_json();
-    std::fs::write(
-        &schedules_path,
-        serde_json::to_string_pretty(&vec![task]).unwrap(),
-    )
-    .unwrap();
-
-    let loaded: Vec<serde_json::Value> =
-        serde_json::from_str(&std::fs::read_to_string(&schedules_path).unwrap()).unwrap();
-    assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0]["scheduleId"].as_str().unwrap(), "sched-1");
-
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
 // -----------------------------------------------------------------------
 // Task 6.3: Worker termination tests
 // -----------------------------------------------------------------------
@@ -75,6 +48,7 @@ async fn terminate_workflow_worker_process_exits_early_via_try_wait() {
             session_id.to_string(),
             WorkerHandle {
                 child,
+                generation: 0,
                 stdin: std::sync::Arc::new(tokio::sync::Mutex::new(stdin)),
             },
         );

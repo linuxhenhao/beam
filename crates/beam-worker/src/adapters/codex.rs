@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, read_dir};
 use std::io::Read;
 use std::io::Seek;
@@ -8,12 +8,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use beam_core::{FinalOutputKind, InitConfig};
+use beam_core::InitConfig;
 use serde_json::Value;
 
 use crate::adapter::{
-    Adapter, PendingTurnKind, PollResult, ResolveOutcome, SpawnSpec, SubmitResult,
-    TranscriptCursor, file_size, is_uuid_like, normalize_history_text,
+    Adapter, PendingInputOccurrence, PollResult, ResolveOutcome, SpawnSpec, SubmitRecheck,
+    SubmitResult, TranscriptCursor, TurnBinding, TurnInputContext, completed_output_for_binding,
+    file_size, is_uuid_like, normalize_history_text, push_pending_input,
+    take_matching_pending_input, transcript_source_key,
 };
 use crate::backend::SessionBackend;
 use crate::composer::{
@@ -42,18 +44,29 @@ async fn composer_on_screen(backend: &dyn SessionBackend) -> bool {
     screen_has_composer(&screen, PLAIN_COMPOSER)
 }
 
-/// Type `content` into the composer, submit it, and confirm it against the
-/// submit history. Returns the CLI session id when the submit was confirmed.
+/// Type `content` into the composer, submit it, and confirm it.
+///
+/// Returns `(accepted, cli_session_id)`. `accepted` is true when we visibly
+/// saw the pasted draft in the composer and it was then released (transcript,
+/// queued badge, empty or placeholder), which is a reliable signal that the
+/// CLI took the input. `cli_session_id` is filled in when the submit history
+/// also names the session; history can land several seconds after Enter
+/// (especially on the first prompt), so its absence must not turn an accepted
+/// submit into a failure.
 async fn type_and_submit(
     backend: &dyn SessionBackend,
     history_path: &Path,
     history_boundary: &HistoryBoundary,
     content: &str,
-) -> Result<Option<String>> {
+) -> Result<(bool, Option<String>)> {
     backend.paste_text(content).await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let typed_screen = backend.capture_viewport().await.unwrap_or_default();
     let draft_fgs = sample_draft_fgs(&typed_screen, PLAIN_COMPOSER);
+    // Empty draft colors mean the paste never rendered in the composer. In
+    // that case an empty composer after Enter proves nothing, so keep relying
+    // on the transcript/history confirmation below.
+    let saw_draft = !draft_fgs.is_empty();
     let queue = screen_looks_busy(&typed_screen);
     let submit_via = if queue { "tab" } else { "enter" };
     tracing::debug!(busy = queue, submit_via, "codex submit key");
@@ -63,7 +76,7 @@ async fn type_and_submit(
         backend.send_enter().await?;
     }
     let mut confirmed_session_id: Option<String> = None;
-    confirm_typed_submit(
+    let confirmed = confirm_typed_submit(
         backend,
         PLAIN_COMPOSER,
         &draft_fgs,
@@ -85,7 +98,17 @@ async fn type_and_submit(
         },
     )
     .await?;
-    Ok(confirmed_session_id)
+    Ok((confirmed && saw_draft, confirmed_session_id))
+}
+
+#[derive(Debug, Clone)]
+struct UnconfirmedSubmit {
+    turn_id: String,
+    content: String,
+    history_boundary: HistoryBoundary,
+    /// The rollout appended this turn's user record before the history check
+    /// succeeded. That transcript occurrence is proof the CLI consumed it.
+    transcript_confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -99,10 +122,20 @@ pub(crate) struct CodexState {
     cli_session_id: Option<String>,
     cursor: TranscriptCursor,
     adopt_mode: bool,
+    resume_mode: bool,
     adopt_restored_from_metadata: bool,
     adopt_preamble_emitted: bool,
-    pending_remote_user_inputs: VecDeque<String>,
-    active_turn: Option<PendingTurnKind>,
+    pending_inputs: VecDeque<PendingInputOccurrence>,
+    active_bindings: VecDeque<TurnBinding>,
+    emitted_output_sources: HashSet<String>,
+    /// Last submit that returned `submitted: false`, kept so the worker's
+    /// deferred recheck can still find a slow `history.jsonl` append.
+    unconfirmed_submit: Option<UnconfirmedSubmit>,
+    /// Codex used to tag final assistant items with `phase: "final_answer"`;
+    /// when that tag is present we keep using it and ignore `task_complete`
+    /// (which mirrors the same answer). Newer rollouts without the tag fall
+    /// back to the single-per-turn `task_complete` terminal.
+    saw_final_answer_phase: bool,
 }
 
 fn state_from_init(init: &InitConfig) -> CodexState {
@@ -143,6 +176,11 @@ fn create_state_with_paths(
     history_path: PathBuf,
     home_dir: PathBuf,
 ) -> CodexState {
+    let resume_mode = init.resume || init.adopted_from.is_some();
+    let mut cursor = TranscriptCursor::new();
+    if !resume_mode {
+        cursor.set_start_boundary(0);
+    }
     CodexState {
         label: beam_core::cli_specs::cli_spec(&init.cli_id)
             .map(|spec| spec.label)
@@ -152,12 +190,16 @@ fn create_state_with_paths(
         rollout_path: None,
         cli_pid: None,
         cli_session_id: init.cli_session_id.clone(),
-        cursor: TranscriptCursor::new(),
+        cursor,
         adopt_mode: init.adopted_from.is_some(),
+        resume_mode,
         adopt_restored_from_metadata: init.adopt_restored_from_metadata,
         adopt_preamble_emitted: false,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     }
 }
 
@@ -187,45 +229,54 @@ impl Adapter for CodexState {
         backend: &dyn SessionBackend,
         content: &str,
     ) -> Result<SubmitResult> {
-        if self.adopt_mode {
-            self.pending_remote_user_inputs
-                .push_back(normalize_history_text(content));
+        self.submit_input(backend, content, None).await
+    }
+
+    async fn write_input_with_context(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: &TurnInputContext,
+    ) -> Result<SubmitResult> {
+        self.submit_input(backend, content, Some(context)).await
+    }
+
+    async fn recheck_submit(&mut self, content: &str, turn_id: &str) -> Result<SubmitRecheck> {
+        let Some(unconfirmed) = self.unconfirmed_submit.clone() else {
+            return Ok(SubmitRecheck::Unconfirmed);
+        };
+        if unconfirmed.turn_id != turn_id
+            || normalize_history_text(&unconfirmed.content) != normalize_history_text(content)
+        {
+            // Another submit superseded this attempt; leave its pending
+            // occurrence alone and stay quiet.
+            return Ok(SubmitRecheck::Unconfirmed);
         }
-        // Soft gate: a missing composer only means "type blind", never "fail".
-        // A cosmetic restyling of the TUI must not make the session unusable.
-        let composer_ready = wait_for_codex_composer(backend).await;
-        let history_boundary = capture_history_boundary(&self.history_path)?;
-        let mut confirmed_session_id =
-            type_and_submit(backend, &self.history_path, &history_boundary, content).await?;
-        if confirmed_session_id.is_none() && !composer_on_screen(backend).await {
-            // Our text is not sitting in a composer, so the paste was dropped or
-            // landed in a start-up dialog (codex's "Update available!" menu owns
-            // the input area until it is answered) rather than being rejected by
-            // the model. Wait for a real composer and type once more instead of
-            // reporting a failed turn.
-            tracing::debug!(
-                composer_ready,
-                "codex input is not in a composer after a failed confirm; retyping"
-            );
-            if wait_for_codex_composer(backend).await {
-                confirmed_session_id =
-                    type_and_submit(backend, &self.history_path, &history_boundary, content)
-                        .await?;
-            }
-        }
-        if let Some(cli_session_id) = confirmed_session_id {
-            self.cli_session_id = Some(cli_session_id.clone());
-            return Ok(SubmitResult {
-                submitted: true,
-                cli_session_id: Some(cli_session_id),
-                ..Default::default()
+        self.unconfirmed_submit = None;
+        if unconfirmed.transcript_confirmed {
+            // The rollout already contains this turn's user record, which is
+            // the stronger proof: the CLI consumed the input regardless of
+            // whether history.jsonl ever gets the append we can see.
+            return Ok(SubmitRecheck::Confirmed {
+                cli_session_id: None,
             });
         }
-        Ok(SubmitResult {
-            submitted: false,
-            cli_session_id: self.cli_session_id.clone(),
-            failure_reason: Some(format!("{} did not accept the input", self.label)),
-        })
+        match codex_history_match(&self.history_path, &unconfirmed.history_boundary, content)? {
+            Some(sid) => {
+                let cli_session_id = self.bind_owned_history_session_id(Some(sid));
+                if let Some(sid) = cli_session_id.clone() {
+                    self.cli_session_id = Some(sid);
+                }
+                Ok(SubmitRecheck::Confirmed { cli_session_id })
+            }
+            None => {
+                // The input really never reached the CLI: drop the pending
+                // occurrence so a later identical prompt cannot bind to it.
+                self.pending_inputs
+                    .retain(|occurrence| occurrence.turn_id != turn_id);
+                Ok(SubmitRecheck::Unconfirmed)
+            }
+        }
     }
 
     fn poll(&mut self) -> Result<PollResult> {
@@ -246,15 +297,18 @@ impl Adapter for CodexState {
 
         let mut result = PollResult {
             cli_session_id: self.cli_session_id.clone(),
-            final_output: None,
-            final_output_kind: None,
-            final_output_user_text: None,
-            adopt_preamble: None,
-            prompt_ready: false,
+            ..Default::default()
         };
         let Some(path) = self.rollout_path.clone() else {
             return Ok(result);
         };
+        if self.cursor.start_boundary().is_none() {
+            self.cursor.set_start_boundary(if self.resume_mode {
+                file_size(&path)
+            } else {
+                0
+            });
+        }
         if self.adopt_mode && !self.adopt_preamble_emitted {
             if !self.adopt_restored_from_metadata {
                 result.adopt_preamble = baseline_codex_adopt_preamble(&path)?;
@@ -263,11 +317,38 @@ impl Adapter for CodexState {
             self.adopt_preamble_emitted = true;
             return Ok(result);
         }
-        let lines = self.cursor.drain(&path)?;
+        let lines = self.cursor.drain_with_offsets(&path)?;
         for line in &lines {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
+            let Ok(value) = serde_json::from_str::<Value>(&line.text) else {
                 continue;
             };
+            if value.get("type").and_then(Value::as_str) == Some("event_msg") {
+                let payload = value.get("payload").unwrap_or(&Value::Null);
+                if payload.get("type").and_then(Value::as_str) == Some("task_complete")
+                    && !self.saw_final_answer_phase
+                {
+                    result.prompt_ready = true;
+                    let text = payload
+                        .get("last_agent_message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let source_key = transcript_source_key(&path, line.offset, &line.text);
+                    if !self.emitted_output_sources.insert(source_key.clone()) {
+                        self.active_bindings.pop_front();
+                        continue;
+                    }
+                    let binding = self.next_terminal_binding();
+                    result.completed_outputs.push(completed_output_for_binding(
+                        text.to_string(),
+                        binding,
+                        source_key,
+                    ));
+                }
+                continue;
+            }
             if value.get("type").and_then(Value::as_str) != Some("response_item") {
                 continue;
             }
@@ -275,55 +356,71 @@ impl Adapter for CodexState {
             if payload.get("type").and_then(Value::as_str) != Some("message") {
                 continue;
             }
-            if let Some(role) = payload.get("role").and_then(Value::as_str) {
-                match role {
-                    "user" if self.adopt_mode => {
-                        let text = extract_codex_message_text(payload.get("content"));
-                        if !text.trim().is_empty() {
-                            let normalized = normalize_history_text(&text);
-                            let kind = if self
-                                .pending_remote_user_inputs
-                                .front()
-                                .map(|expected| *expected == normalized)
-                                .unwrap_or(false)
+            let Some(role) = payload.get("role").and_then(Value::as_str) else {
+                continue;
+            };
+            match role {
+                "user" => {
+                    let text = extract_codex_message_text(payload.get("content"));
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let normalized = normalize_history_text(&text);
+                    let binding = match take_matching_pending_input(
+                        &mut self.pending_inputs,
+                        &normalized,
+                        line.offset,
+                    ) {
+                        Some(occurrence) => {
+                            if let Some(unconfirmed) = self.unconfirmed_submit.as_mut()
+                                && unconfirmed.turn_id == occurrence.turn_id
                             {
-                                let _ = self.pending_remote_user_inputs.pop_front();
-                                PendingTurnKind::Remote
-                            } else {
-                                PendingTurnKind::Local { user_text: text }
-                            };
-                            self.active_turn = Some(kind);
-                        }
-                    }
-                    "assistant"
-                        if payload.get("phase").and_then(Value::as_str) == Some("final_answer") =>
-                    {
-                        let text = extract_codex_text(payload.get("content"), "output_text");
-                        if let Some(text) = self.cursor.emit_if_new(&text) {
-                            let kind = self.active_turn.take().or({
-                                if self.adopt_mode {
-                                    Some(PendingTurnKind::LocalHeadless)
-                                } else {
-                                    None
-                                }
-                            });
-                            result.final_output = Some(text);
-                            match kind {
-                                Some(PendingTurnKind::Local { user_text }) => {
-                                    result.final_output_kind = Some(FinalOutputKind::LocalTurn);
-                                    result.final_output_user_text = Some(user_text);
-                                }
-                                Some(PendingTurnKind::LocalHeadless) => {
-                                    result.final_output_kind =
-                                        Some(FinalOutputKind::LocalTurnHeadless);
-                                }
-                                _ => {}
+                                // The CLI wrote this turn's user record: the
+                                // input was consumed even if history.jsonl is
+                                // still lagging.
+                                unconfirmed.transcript_confirmed = true;
                             }
-                            result.prompt_ready = true;
+                            TurnBinding::Bound {
+                                turn_id: occurrence.turn_id,
+                            }
                         }
-                    }
-                    _ => {}
+                        None if self.adopt_mode => TurnBinding::Local {
+                            user_text: Some(text),
+                        },
+                        // A managed (non-adopt) session only receives input
+                        // through the daemon. Unmatched user events here are
+                        // codex's initial context (AGENTS/environment) or a
+                        // replayed transcript, not turns: binding a final
+                        // answer to them would drop the real answer.
+                        None => continue,
+                    };
+                    // Queued B input can appear before A's final answer, so
+                    // keep occurrences in order and consume the oldest.
+                    self.active_bindings.push_back(binding);
                 }
+                "assistant"
+                    if payload.get("phase").and_then(Value::as_str) == Some("final_answer") =>
+                {
+                    self.saw_final_answer_phase = true;
+                    let text = extract_codex_text(payload.get("content"), "output_text");
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let source_key = transcript_source_key(&path, line.offset, &line.text);
+                    if !self.emitted_output_sources.insert(source_key.clone()) {
+                        // A replayed final still belongs to the oldest queued
+                        // occurrence; consume it so a following new turn does
+                        // not bind to the stale slot.
+                        self.active_bindings.pop_front();
+                        continue;
+                    }
+                    let binding = self.next_terminal_binding();
+                    result
+                        .completed_outputs
+                        .push(completed_output_for_binding(text, binding, source_key));
+                    result.prompt_ready = true;
+                }
+                _ => {}
             }
         }
         Ok(result)
@@ -331,6 +428,125 @@ impl Adapter for CodexState {
 
     fn on_spawned(&mut self, child_pid: Option<u32>) {
         self.cli_pid = child_pid;
+    }
+}
+
+impl CodexState {
+    /// Accept a history session id only when the observed pid owns that
+    /// rollout. `history.jsonl` is shared by every Codex pane under one
+    /// `CODEX_HOME`, so identical text submitted by a sibling pane can land
+    /// first; binding that foreign id would attach this pane to the wrong
+    /// conversation. Without an observed pid (mock backends, legacy callers)
+    /// the id is accepted as before.
+    fn bind_owned_history_session_id(&self, sid: Option<String>) -> Option<String> {
+        let sid = sid?;
+        match self.cli_pid {
+            None => Some(sid),
+            Some(pid) => {
+                let owned = codex_rollout_sid_set_by_pid(pid, &self.home_dir);
+                codex_history_sid_is_owned(&sid, &owned).then_some(sid)
+            }
+        }
+    }
+
+    /// Close the oldest queued occurrence. A terminal without any preceding
+    /// user record is a local turn in adopt mode and unattributed otherwise.
+    fn next_terminal_binding(&mut self) -> TurnBinding {
+        self.active_bindings.pop_front().unwrap_or_else(|| {
+            if self.adopt_mode {
+                TurnBinding::Local { user_text: None }
+            } else {
+                TurnBinding::Unattributed {
+                    reason: "codex final answer had no preceding user event".to_string(),
+                }
+            }
+        })
+    }
+
+    async fn submit_input(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: Option<&TurnInputContext>,
+    ) -> Result<SubmitResult> {
+        let boundary = self.rollout_path.as_ref().map(|path| file_size(path));
+        if self.cursor.start_boundary().is_none()
+            && let Some(boundary) = boundary
+        {
+            self.cursor.set_start_boundary(boundary);
+        }
+        // Soft gate: a missing composer only means "type blind", never "fail".
+        // A cosmetic restyling of the TUI must not make the session unusable.
+        let composer_ready = wait_for_codex_composer(backend).await;
+        let history_boundary = capture_history_boundary(&self.history_path)?;
+        // Record the occurrence before typing (as the binding contract says):
+        // codex can append the rollout user event before the history entry we
+        // use for confirmation, and polling runs concurrently. If the submit
+        // really fails we remove the occurrence again below.
+        let mut registered_pending = false;
+        if let Some(context) = context {
+            push_pending_input(
+                &mut self.pending_inputs,
+                PendingInputOccurrence {
+                    turn_id: context.turn_id.clone(),
+                    normalized_text: normalize_history_text(content),
+                    boundary,
+                },
+            );
+            registered_pending = true;
+        }
+        let (mut accepted, mut confirmed_session_id) =
+            type_and_submit(backend, &self.history_path, &history_boundary, content).await?;
+        if confirmed_session_id.is_none() && !composer_on_screen(backend).await {
+            // Our text is not sitting in a composer, so the paste was dropped or
+            // landed in a start-up dialog (codex's "Update available!" menu owns
+            // the input area until it is answered) rather than being rejected by
+            // the model. Wait for a real composer and type once more instead of
+            // reporting a failed turn.
+            tracing::debug!(
+                composer_ready,
+                "codex input is not in a composer after a failed confirm; retyping"
+            );
+            if wait_for_codex_composer(backend).await {
+                let (retry_accepted, retry_session_id) =
+                    type_and_submit(backend, &self.history_path, &history_boundary, content)
+                        .await?;
+                accepted |= retry_accepted;
+                confirmed_session_id = retry_session_id;
+            }
+        }
+        let history_matched = confirmed_session_id.is_some();
+        let cli_session_id = self.bind_owned_history_session_id(confirmed_session_id);
+        if let Some(cli_session_id) = cli_session_id.clone() {
+            self.cli_session_id = Some(cli_session_id);
+        }
+        if accepted || history_matched {
+            return Ok(SubmitResult {
+                submitted: true,
+                cli_session_id: cli_session_id.or_else(|| self.cli_session_id.clone()),
+                ..Default::default()
+            });
+        }
+        // Keep the pending occurrence: the deferred recheck may still find the
+        // late history append, and the transcript user event must remain
+        // attributable in the meantime. `recheck_submit` drops it if the input
+        // is conclusively missing.
+        if registered_pending && let Some(context) = context {
+            self.unconfirmed_submit = Some(UnconfirmedSubmit {
+                turn_id: context.turn_id.clone(),
+                content: content.to_string(),
+                history_boundary,
+                transcript_confirmed: false,
+            });
+        }
+        Ok(SubmitResult {
+            submitted: false,
+            cli_session_id: self.cli_session_id.clone(),
+            failure_reason: Some(format!(
+                "{} submit was not confirmed (it may still be running)",
+                self.label
+            )),
+        })
     }
 }
 
@@ -411,7 +627,11 @@ fn codex_history_match(
         let Some(actual) = history_text(&value) else {
             continue;
         };
-        if normalize_history_text(actual) == expected {
+        // Codex stores the submitted composer text trimmed, so a message with
+        // leading/trailing whitespace never appears byte-for-byte.
+        let actual = normalize_history_text(actual);
+        let trimmed = expected.trim();
+        if actual == expected || (!trimmed.is_empty() && actual.trim() == trimmed) {
             return Ok(history_session_id(&value).map(ToOwned::to_owned));
         }
     }
@@ -659,6 +879,42 @@ fn find_codex_rollout_by_fd_dir(
     }
 }
 
+/// Every rollout session id an fd directory points at, lowercased. `None`
+/// means the fd table could not be enumerated at all (sandbox denial), which
+/// callers must treat as "ownership unproven", not as "owns nothing".
+fn codex_rollout_sid_set_by_fd_dir(fd_dir: &Path, sessions_root: &Path) -> Option<HashSet<String>> {
+    let entries = read_dir(fd_dir).ok()?;
+    let mut set = HashSet::new();
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        if target.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+            || !target.starts_with(sessions_root)
+        {
+            continue;
+        }
+        if let Some(session_id) = codex_session_id_from_rollout_path(&target.to_string_lossy()) {
+            set.insert(session_id.to_lowercase());
+        }
+    }
+    Some(set)
+}
+
+fn codex_rollout_sid_set_by_pid(pid: u32, home_dir: &Path) -> Option<HashSet<String>> {
+    codex_rollout_sid_set_by_fd_dir(
+        &PathBuf::from(format!("/proc/{pid}/fd")),
+        &home_dir.join("sessions"),
+    )
+}
+
+/// Fail closed: an unreadable fd table or an id absent from it is unproven.
+fn codex_history_sid_is_owned(sid: &str, owned: &Option<HashSet<String>>) -> bool {
+    owned
+        .as_ref()
+        .is_some_and(|set| set.contains(&sid.to_lowercase()))
+}
+
 fn codex_session_id_from_rollout_path(path: &str) -> Option<String> {
     let base = Path::new(path).file_name()?.to_str()?;
     if !base.starts_with("rollout-") || !base.ends_with(".jsonl") {
@@ -681,3 +937,11 @@ fn codex_session_id_from_rollout_path(path: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "codex_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "codex_resume_tests.rs"]
+mod resume_tests;
+
+#[cfg(test)]
+#[path = "codex_submit_tests.rs"]
+mod submit_tests;

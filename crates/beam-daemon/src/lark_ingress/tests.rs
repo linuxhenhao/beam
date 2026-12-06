@@ -864,6 +864,7 @@ async fn send_input_keeps_live_card_when_turn_card_begin_fails() {
             session.session_id.clone(),
             WorkerHandle {
                 child,
+                generation: 0,
                 stdin: Arc::new(Mutex::new(stdin)),
             },
         );

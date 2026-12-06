@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ipc::{CliUsageLimitState, ScreenStatus},
     session::{AdoptedFrom, AgentAttention, PendingResponseCardState, Session, SessionStatus},
+    turn::TurnContext,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +51,82 @@ pub struct MentionTarget {
     pub name: Option<String>,
 }
 
+/// What a structured `beam send` claims about the model response.
+///
+/// `Final` declares the response complete; `Progress`/`Auxiliary` are visible
+/// side messages that must not occupy the final publication slot. Omitting the
+/// field keeps the legacy unbound send behavior.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseKind {
+    Progress,
+    Final,
+    Auxiliary,
+}
+
+impl ResponseKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Progress => "progress",
+            Self::Final => "final",
+            Self::Auxiliary => "auxiliary",
+        }
+    }
+}
+
+impl std::str::FromStr for ResponseKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "progress" => Ok(Self::Progress),
+            "final" => Ok(Self::Final),
+            "auxiliary" => Ok(Self::Auxiliary),
+            other => Err(format!(
+                "invalid response kind \"{other}\": must be progress|final|auxiliary"
+            )),
+        }
+    }
+}
+
+/// How the daemon resolved the send's turn identity.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SendSource {
+    /// The request named a turn (directly or through an immutable context) and
+    /// the authoritative turn record was loaded.
+    ExplicitTurn,
+    /// A verified adapter/tool/hook binding supplied the turn identity.
+    NativeVerified,
+    /// The request did not name a turn, so the session's current turn was used.
+    SessionTurn,
+}
+
+impl SendSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ExplicitTurn => "explicit_turn",
+            Self::NativeVerified => "native_verified",
+            Self::SessionTurn => "session_turn",
+        }
+    }
+}
+
+/// Result of a structured send. Delivery is synchronous, so `status` is
+/// `delivered`, `partial`, or `noop` (local session).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SendResponse {
+    pub publication_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub status: String,
+    pub source: SendSource,
+    #[serde(default)]
+    pub message_ids: Vec<String>,
+    #[serde(default)]
+    pub attachment_errors: Vec<String>,
+}
+
 /// Structured request for beam send.
 ///
 /// Only `content` is required; all other fields are optional with sensible defaults,
@@ -57,6 +134,23 @@ pub struct MentionTarget {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FinalOutputRequest {
     pub content: String,
+
+    // ---- explicit turn / response kind (PR4) ----
+    /// Explicit authoritative turn id (`--turn-id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Path to an immutable turn context file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_context_file: Option<String>,
+    /// Inline immutable turn context (the CLI expands `--turn-context-file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_context: Option<TurnContext>,
+    /// Whether this send is progress, the final answer, or auxiliary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_kind: Option<ResponseKind>,
+    /// Stable operation id echoed in the response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
 
     // ---- mention / attention policy ----
     /// Explicit mention targets (--mention <open_id[:name]>, repeatable).
@@ -308,4 +402,94 @@ pub struct AttentionRequest {
     pub session_id: String,
     pub kind: String,
     pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionScope;
+    use crate::turn::{TurnOrigin, TurnRecord, TurnReplyContext};
+
+    #[test]
+    fn final_output_request_optional_fields_are_omittable() {
+        let req: FinalOutputRequest =
+            serde_json::from_str(r#"{"content":"hello"}"#).expect("minimal payload");
+        assert_eq!(req.content, "hello");
+        assert_eq!(req.turn_id, None);
+        assert_eq!(req.turn_context_file, None);
+        assert_eq!(req.turn_context, None);
+        assert_eq!(req.response_kind, None);
+        assert_eq!(req.publication_id, None);
+    }
+
+    #[test]
+    fn explicit_send_fields_roundtrip() {
+        let record = TurnRecord::new(
+            "session-1",
+            "turn-1",
+            TurnOrigin::Lark,
+            TurnReplyContext {
+                lark_app_id: "app".to_string(),
+                chat_id: "chat".to_string(),
+                root_message_id: Some("root".to_string()),
+                quote_message_id: Some("quote".to_string()),
+                sender_open_id: Some("ou_sender".to_string()),
+                owner_fallback_open_id: Some("ou_owner".to_string()),
+                scope: SessionScope::Chat,
+                chat_type: Some("group".to_string()),
+            },
+        );
+        let req = FinalOutputRequest {
+            content: "done".to_string(),
+            turn_id: Some("turn-1".to_string()),
+            turn_context_file: Some("/tmp/turn.json".to_string()),
+            turn_context: Some(TurnContext::from_record(&record)),
+            response_kind: Some(ResponseKind::Final),
+            publication_id: Some("pub-1".to_string()),
+            mentions: Vec::new(),
+            mention_back: true,
+            no_mention: false,
+            files: Vec::new(),
+            images: Vec::new(),
+            top_level: false,
+            chat_id: None,
+            into: None,
+            quote: None,
+            no_quote: false,
+            voice: false,
+            attention: None,
+            card: false,
+            text: false,
+            anyway: false,
+        };
+        let json = serde_json::to_string(&req).expect("serialize");
+        let back: FinalOutputRequest = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, req);
+    }
+
+    #[test]
+    fn response_kind_parses_known_values_and_rejects_unknown() {
+        assert_eq!(
+            "progress".parse::<ResponseKind>().unwrap(),
+            ResponseKind::Progress
+        );
+        assert_eq!(
+            "FINAL".parse::<ResponseKind>().unwrap(),
+            ResponseKind::Final
+        );
+        assert_eq!(
+            "auxiliary".parse::<ResponseKind>().unwrap(),
+            ResponseKind::Auxiliary
+        );
+        let err = "verbose".parse::<ResponseKind>().unwrap_err();
+        assert!(err.contains("progress|final|auxiliary"));
+    }
+
+    #[test]
+    fn response_kind_uses_snake_case_json() {
+        assert_eq!(
+            serde_json::to_string(&ResponseKind::Auxiliary).unwrap(),
+            "\"auxiliary\""
+        );
+    }
 }

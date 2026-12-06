@@ -5,8 +5,8 @@ use std::{os::unix::process::CommandExt, process::Command as StdCommand};
 use anyhow::Result;
 use beam_core::{
     ApiHealth, BeamPaths, BotConfig, CreateSessionRequest, DaemonRuntimeState, FinalOutputRequest,
-    MentionTarget, RestartSessionRequest, ResumeSessionRequest, Session, SessionInputRequest,
-    SessionStatus, SessionSummary,
+    MentionTarget, ResponseKind, RestartSessionRequest, ResumeSessionRequest, Session,
+    SessionInputRequest, SessionStatus, SessionSummary, TurnContext,
 };
 use clap::{Args, Parser, Subcommand};
 use reqwest::Client;
@@ -164,6 +164,22 @@ struct SendArgs {
     /// Message body (positional). If omitted, reads from stdin.
     content: Option<String>,
 
+    /// Explicit authoritative turn id for this send.
+    #[arg(long = "turn-id", value_name = "TURN_ID")]
+    turn_id: Option<String>,
+
+    /// Read an immutable turn context (session_id, turn_id, frozen reply context).
+    #[arg(long = "turn-context-file", value_name = "PATH")]
+    turn_context_file: Option<PathBuf>,
+
+    /// Declare the response kind: progress, final, or auxiliary.
+    #[arg(long = "response-kind", value_name = "progress|final|auxiliary")]
+    response_kind: Option<ResponseKind>,
+
+    /// Stable publication id echoed by the daemon.
+    #[arg(long = "publication-id", value_name = "ID")]
+    publication_id: Option<String>,
+
     /// Mention someone by open_id[:name]; may be repeated.
     #[arg(long = "mention", value_name = "OPEN_ID[:NAME]")]
     mention: Vec<String>,
@@ -285,6 +301,10 @@ pub(crate) use cli_commands::ask_line;
 #[cfg(test)]
 #[path = "cli_commands/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cli_commands/tests_send.rs"]
+mod tests_send;
 
 #[tokio::main]
 async fn main() -> Result<()> {

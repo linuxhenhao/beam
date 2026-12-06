@@ -688,7 +688,7 @@ Claude/Codex transcript 格式会变化。Rust 版应把 bridge 做成 adapter �
 | Rate buckets | `state/rate-buckets.json` | 新增，定期 30 秒落盘 |
 | Lark event dedupe | `state/recent-lark-events.json` | 新增，5 分钟窗口 |
 | Final output retry queue | `state/final-output-retries.json` | 新增，重启后恢复未完成的 final output 投递 |
-| Schedule tasks | `schedules.json` | 已有，新增 daemon scheduler loop 按 next_run_at 触发 |
+| Schedule tasks | `schedules.json` | canonical task map 投影（按 task id 索引）；控制记录在 `state/schedule-controls/<task>.json`，运行记录在 `state/schedule-runs/<run>.json`；顶层数组或损坏 JSON 会报错，不会归档、迁移或自动导入 |
 
 ### 已知限制
 
@@ -702,7 +702,7 @@ Claude/Codex transcript 格式会变化。Rust 版应把 bridge 做成 adapter �
 
 5. **Rate bucket 窗口精度**：定期 30 秒落盘可能导致极端情况下丢失最近 30 秒内的计数，窗口上限误差 ≤ 30 秒。不影响安全性。
 
-6. **Scheduler loop**：daemon 启动后每 30 秒扫描 `schedules.json`，触发 `next_run_at` 到期的 enabled task。Once 类型执行后禁用，interval/cron 类型通过 `mark_run` 计算下一次。
+6. **Scheduler loop 与运行结算**：daemon 每 30 秒扫描 control 记录，而不是直接改 map。自动运行身份是 task + task incarnation + 到期 UTC occurrence；手动运行身份是 task + incarnation + 稳定 request ID。claim 在共享写锁内依次写入 run `Prepared`、control 的 active run 引用、canonical map 投影，只有 control 已引用 run 才允许 spawn；孤立 Prepared run 不会执行。run 冻结 task revision、bot 的 backend/CLI/model/args、cwd、prompt、route 和 deliver，缓存 session/turn ID 并复用 `create_session_internal` 创建会话。等待使用精确 turn 的 durable 记录和该 turn 的 publication 状态，不使用“最近一次 final”。结算分 execution（output ready/failed/cancelled/timeout/unknown）与 delivery（not required/local saved/pending/delivered/partial/failed/unknown）：ownership release 只匹配 incarnation + active run + claim revision，repeat/next_run 投影还要求 task revision 未变化；Unknown delivery 保留 ownership 供人工审查，不会触发新的模型运行。Local 输出写到 `state/schedule-runs/<run>.output.md` 并记录 digest。Cron 保持现有五字段表达式（minute hour day-of-month month day-of-week，无 seconds 字段）和 UTC 语义：创建时计算首个 `next_run_at`，成功或失败结算后按 UTC occurrence 推进到严格未来的下一次，且不自动禁用；重启后错过的 occurrence 直接跳到未来，不补跑历史。Once 仍在一次运行后禁用，Interval 仍是完成时间 + 分钟数；pause/delete 覆盖推进逻辑，暂停或删除的任务不会自行推进或重新启用。CLI/dashboard 展示的 Cron 文本显式标注 UTC。CLI 的 schedule CRUD 全部走 daemon HTTP API，`beam schedule run` 调用 `POST /api/schedules/{id}/runs` 并返回 run ID；daemon 不可达时直接报错。`schedules.json` 只接受 canonical 对象映射；顶层数组或损坏 JSON 会作为存储错误返回，不会被自动迁移、归档或导入。
 
 ## 22. 初始建议
 

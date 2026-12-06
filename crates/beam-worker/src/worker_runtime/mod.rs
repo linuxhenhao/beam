@@ -23,7 +23,9 @@ pub(crate) use unicode_width::UnicodeWidthChar;
 pub(crate) use uuid::Uuid;
 
 pub(crate) use crate::adapter::CliAdapter;
-pub(crate) use crate::adapter::ResolveOutcome;
+pub(crate) use crate::adapter::{
+    OutputAttribution, PollResult, ResolveOutcome, SubmitRecheck, TurnInputContext,
+};
 pub(crate) use crate::adapter::{TUI_READY_TIMEOUT, wait_for_ready};
 pub(crate) use crate::backend::{SessionBackend, SpawnOpts};
 pub(crate) use beam_core::cli_specs::ReadyProbe;
@@ -32,7 +34,9 @@ mod analyzer;
 mod coordinator;
 mod coordinator_runtime;
 mod embedded_font;
+mod final_output_forward;
 mod grok_prompts;
+mod ipc;
 mod launch;
 #[cfg(test)]
 mod launch_live;
@@ -44,9 +48,10 @@ mod tui;
 pub(crate) use analyzer::*;
 pub(crate) use coordinator::*;
 pub(crate) use coordinator_runtime::coordinator_loop;
+pub(crate) use final_output_forward::*;
+pub(crate) use ipc::{send_message, set_worker_generation};
 #[cfg(test)]
 pub(crate) use run_loop::maybe_inject_term;
 pub use run_loop::run;
-pub(crate) use run_loop::send_message;
 pub(crate) use screenshot::*;
 pub(crate) use tui::*;

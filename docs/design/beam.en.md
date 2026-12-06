@@ -88,6 +88,16 @@ Daemon slash-command classification should only intercept Beam daemon commands. 
 
 Workflows add an event-log-driven DAG layer on top of sessions. Activities can call agents, wait for humans, or run side effects. The event log is the recovery source of truth. Wait resolution, cancellation, worker crash, and side-effect completion must all materialize durable events.
 
+## Scheduling
+
+`schedules.json` is a projection of the canonical task map keyed by task id. Authoritative control records live in `state/schedule-controls/<task>.json` (incarnation, monotonic revision, full effective config, pause/delete tombstone, active run and settled run ids), and run history lives in `state/schedule-runs/<run>.json`. The daemon scans control records every 30 seconds; it does not add a high-resolution scheduler.
+
+An automatic run identity is task + task incarnation + due UTC occurrence; a manual run identity is task + incarnation + a stable request ID. Under the shared schedule write lock the daemon persists the run as `Prepared`, then the control active-run reference, then the canonical-map projection. Only after the control references the run may it spawn, so an orphan `Prepared` run never executes. A run freezes the task revision, bot backend/CLI/model/args, working directory, prompt, route and delivery mode; session and turn IDs are preallocated and the normal session creation path is reused.
+
+Completion waits on the exact turn's durable execution state and publication status, never on "the latest final". Execution (output ready/failed/cancelled/timeout/unknown) and delivery (not required/local saved/pending/delivered/partial/failed/unknown) are separate. Settlement releases ownership when the incarnation, active run and claim revision match; repeat/next-run projection additionally requires the claimed task revision to be unchanged. Unknown delivery retains ownership for review and never triggers a fresh model run. Local output is stored at `state/schedule-runs/<run>.output.md` with a digest. Cron keeps the existing five-field expression (`minute hour day-of-month month day-of-week`, no seconds) and UTC semantics: creation computes the first `next_run_at`, and success or failure settlement advances to the first UTC occurrence strictly after the terminal timestamp without disabling the task. After a restart, missed occurrences skip forward rather than replaying history. Once still disables after one run, Interval remains completion time plus minutes, and pause/delete overrides advancement so a paused or deleted task never advances or re-enables itself. CLI/dashboard Cron text names UTC explicitly.
+
+The CLI performs schedule CRUD through the daemon HTTP API and never writes a second local schema; an unreachable daemon is an error. `beam schedule run` calls `POST /api/schedules/{id}/runs` and returns the run ID; `GET /api/schedules/{id}/runs/{run_id}` exposes the run record. `schedules.json` must be a canonical object map; a top-level array or corrupt JSON is returned as a storage error and is never migrated, archived, or imported automatically.
+
 ## Recovery Rules
 
 After restart, Beam should:

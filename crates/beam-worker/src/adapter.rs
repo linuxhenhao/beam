@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,9 +10,13 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use beam_core::cli_specs::ReadyProbe;
 use beam_core::{FinalOutputKind, InitConfig};
+use sha2::{Digest, Sha256};
 
 use crate::backend::SessionBackend;
 use crate::composer::PLAIN_COMPOSER;
+
+mod turn_input;
+pub use turn_input::*;
 
 /// Unified resolver outcome for adopt/source resolution.
 ///
@@ -48,21 +53,28 @@ pub struct SubmitResult {
     pub failure_reason: Option<String>,
 }
 
+/// Outcome of a deferred submit recheck (see [`Adapter::recheck_submit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitRecheck {
+    /// The CLI consumed the input after all. `cli_session_id` is set only when
+    /// the adapter could prove which native session owns it.
+    Confirmed { cli_session_id: Option<String> },
+    /// No evidence that the CLI consumed the input.
+    Unconfirmed,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PollResult {
     pub cli_session_id: Option<String>,
     pub final_output: Option<String>,
     pub final_output_kind: Option<FinalOutputKind>,
     pub final_output_user_text: Option<String>,
+    /// Outputs whose originating input occurrence was identified by the
+    /// adapter. When non-empty the runtime forwards these instead of the
+    /// legacy `final_output` fields.
+    pub completed_outputs: Vec<CompletedOutput>,
     pub adopt_preamble: Option<(String, String)>,
     pub prompt_ready: bool,
-}
-
-#[derive(Debug, Clone)]
-pub enum PendingTurnKind {
-    Remote,
-    Local { user_text: String },
-    LocalHeadless,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +112,25 @@ pub trait Adapter: Send + std::fmt::Debug {
         backend: &dyn SessionBackend,
         content: &str,
     ) -> Result<SubmitResult>;
+
+    /// Context-aware input write. Defaults to [`Adapter::write_input`] so
+    /// adapters without reliable attribution keep their existing behavior.
+    async fn write_input_with_context(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        _context: &TurnInputContext,
+    ) -> Result<SubmitResult> {
+        self.write_input(backend, content).await
+    }
+
+    /// Re-check a submit that previously returned `submitted: false` after the
+    /// worker's deferred delay. [`SubmitRecheck::Confirmed`] suppresses the
+    /// failure notice; [`SubmitRecheck::Unconfirmed`] lets it through. Adapters
+    /// without a recheckable receipt use the default and stay unconfirmed.
+    async fn recheck_submit(&mut self, _content: &str, _turn_id: &str) -> Result<SubmitRecheck> {
+        Ok(SubmitRecheck::Unconfirmed)
+    }
 
     /// Drain the CLI transcript and report newly completed final output.
     fn poll(&mut self) -> Result<PollResult>;
@@ -152,6 +183,21 @@ impl CliAdapter {
         self.inner.write_input(backend, content).await
     }
 
+    pub async fn write_input_with_context(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: &TurnInputContext,
+    ) -> Result<SubmitResult> {
+        self.inner
+            .write_input_with_context(backend, content, context)
+            .await
+    }
+
+    pub async fn recheck_submit(&mut self, content: &str, turn_id: &str) -> Result<SubmitRecheck> {
+        self.inner.recheck_submit(content, turn_id).await
+    }
+
     pub fn poll(&mut self) -> Result<PollResult> {
         self.inner.poll()
     }
@@ -182,6 +228,9 @@ pub struct TranscriptCursor {
     offset: u64,
     pending_tail: String,
     emitted_final_text: Option<String>,
+    /// Optional lower bound; lines before it belong to a previous worker/CLI
+    /// run and are skipped. Unset for brand-new transcripts/tests.
+    start_boundary: Option<u64>,
 }
 
 impl TranscriptCursor {
@@ -189,18 +238,47 @@ impl TranscriptCursor {
         Self::default()
     }
 
+    pub fn start_boundary(&self) -> Option<u64> {
+        self.start_boundary
+    }
+
+    pub fn set_start_boundary(&mut self, boundary: u64) {
+        if self.start_boundary.is_none() {
+            self.start_boundary = Some(boundary);
+        }
+    }
+
     /// Read complete lines appended since the last call. Resets offset, tail
     /// and dedupe state automatically when the file was truncated.
+    #[allow(dead_code)] // Used by adapter unit tests and future text-only adapters.
     pub fn drain(&mut self, path: &Path) -> Result<Vec<String>> {
+        Ok(self
+            .drain_with_offsets(path)?
+            .into_iter()
+            .map(|line| line.text)
+            .collect())
+    }
+
+    /// Like [`TranscriptCursor::drain`] but keeps each line's absolute byte
+    /// offset, which adapters use as a source occurrence key.
+    pub fn drain_with_offsets(&mut self, path: &Path) -> Result<Vec<TranscriptLine>> {
         if file_size(path) < self.offset {
             self.offset = 0;
             self.pending_tail.clear();
             self.emitted_final_text = None;
         }
-        let drain = drain_jsonl(path, self.offset, &self.pending_tail)?;
+        let drain = drain_jsonl_with_offsets(path, self.offset, &self.pending_tail)?;
         self.offset = drain.new_offset;
         self.pending_tail = drain.pending_tail;
-        Ok(drain.lines)
+        if let Some(boundary) = self.start_boundary {
+            Ok(drain
+                .lines
+                .into_iter()
+                .filter(|line| line.offset >= boundary)
+                .collect())
+        } else {
+            Ok(drain.lines)
+        }
     }
 
     /// Jump to an absolute byte offset and drop any partial tail (used when
@@ -308,6 +386,7 @@ pub(crate) fn probe_matches(screen: &str, probe: ReadyProbe) -> bool {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct JsonlDrain {
     pub lines: Vec<String>,
@@ -315,13 +394,39 @@ pub struct JsonlDrain {
     pub pending_tail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptLine {
+    pub offset: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+struct JsonlDrainWithOffsets {
+    lines: Vec<TranscriptLine>,
+    new_offset: u64,
+    pending_tail: String,
+}
+
 pub fn file_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 pub fn drain_jsonl(path: &Path, from_offset: u64, pending_tail: &str) -> Result<JsonlDrain> {
+    let drain = drain_jsonl_with_offsets(path, from_offset, pending_tail)?;
+    Ok(JsonlDrain {
+        lines: drain.lines.into_iter().map(|line| line.text).collect(),
+        new_offset: drain.new_offset,
+        pending_tail: drain.pending_tail,
+    })
+}
+
+fn drain_jsonl_with_offsets(
+    path: &Path,
+    from_offset: u64,
+    pending_tail: &str,
+) -> Result<JsonlDrainWithOffsets> {
     if !path.exists() {
-        return Ok(JsonlDrain {
+        return Ok(JsonlDrainWithOffsets {
             lines: Vec::new(),
             new_offset: 0,
             pending_tail: pending_tail.to_string(),
@@ -330,7 +435,7 @@ pub fn drain_jsonl(path: &Path, from_offset: u64, pending_tail: &str) -> Result<
     let size = file_size(path);
     let start = if size < from_offset { 0 } else { from_offset };
     if size == start {
-        return Ok(JsonlDrain {
+        return Ok(JsonlDrainWithOffsets {
             lines: Vec::new(),
             new_offset: start,
             pending_tail: pending_tail.to_string(),
@@ -343,24 +448,74 @@ pub fn drain_jsonl(path: &Path, from_offset: u64, pending_tail: &str) -> Result<
     file.read_to_end(&mut buf)?;
     let text = format!("{}{}", pending_tail, String::from_utf8_lossy(&buf));
     let Some(last_nl) = text.rfind('\n') else {
-        return Ok(JsonlDrain {
+        return Ok(JsonlDrainWithOffsets {
             lines: Vec::new(),
             new_offset: start,
             pending_tail: text,
         });
     };
-    let complete = &text[..last_nl];
+    let complete = &text[..=last_nl];
     let tail = text[last_nl + 1..].to_string();
-    let lines = complete
-        .lines()
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    Ok(JsonlDrain {
+    let base_offset = start.saturating_sub(pending_tail.len() as u64);
+    let mut consumed = 0u64;
+    let mut lines = Vec::new();
+    for segment in complete.split_inclusive('\n') {
+        let offset = base_offset + consumed;
+        consumed += segment.len() as u64;
+        let line = segment.trim();
+        if !line.is_empty() {
+            lines.push(TranscriptLine {
+                offset,
+                text: line.to_string(),
+            });
+        }
+    }
+    Ok(JsonlDrainWithOffsets {
         lines,
         new_offset: size - tail.len() as u64,
         pending_tail: tail,
     })
+}
+
+/// Stable identity for one transcript occurrence.
+///
+/// Provider-native ids (`uuid`, timestamp) survive transcript truncation and
+/// replay. The path/offset/content fallback keeps identical text from A and B
+/// distinct because their byte offsets differ.
+pub fn transcript_source_key(path: &Path, offset: u64, raw: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        if let Some(uuid) = value
+            .get("uuid")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return format!("uuid:{uuid}");
+        }
+        if let Some(timestamp) = value
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return format!("ts:{timestamp}:{}", short_digest(raw));
+        }
+        if let Some(id) = value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            return format!("id:{id}");
+        }
+    }
+    format!("{}@{offset}:{}", path.display(), short_digest(raw))
+}
+
+fn short_digest(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 pub fn normalize_history_text(text: &str) -> String {
@@ -400,6 +555,7 @@ pub(crate) mod test_support {
     /// fields with struct-update syntax (`..test_support::test_init("kimi")`).
     pub(crate) fn test_init(cli_id: &str) -> InitConfig {
         InitConfig {
+            worker_generation: 0,
             session_id: "session-test".to_string(),
             backend_kind: Default::default(),
             herdr_session: None,
@@ -516,6 +672,32 @@ mod tests {
         cursor.skip_to(0);
         assert_eq!(cursor.drain(&path).unwrap().len(), 1);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cursor_offsets_are_absolute_line_starts() {
+        let path = temp_path("cursor-offsets.jsonl");
+        let first = "{\"a\":1}\n";
+        fs::write(&path, format!("{first}{{\"b\":2}}\n")).unwrap();
+        let mut cursor = TranscriptCursor::new();
+        let lines = cursor.drain_with_offsets(&path).unwrap();
+        assert_eq!(lines[0].offset, 0);
+        assert_eq!(lines[1].offset, first.len() as u64);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn source_keys_distinguish_identical_text_by_occurrence() {
+        let path = Path::new("/tmp/transcript.jsonl");
+        let raw = "{\"type\":\"response_item\"}";
+        let first = transcript_source_key(path, 10, raw);
+        let second = transcript_source_key(path, 20, raw);
+        assert_ne!(first, second);
+        assert_eq!(
+            transcript_source_key(path, 10, raw),
+            first,
+            "the same occurrence must keep the same key"
+        );
     }
 
     mod confirm_loop {

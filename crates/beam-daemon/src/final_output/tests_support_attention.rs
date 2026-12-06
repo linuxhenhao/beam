@@ -233,6 +233,11 @@ fn make_attention_req(
 ) -> FinalOutputRequest {
     FinalOutputRequest {
         content: content.to_string(),
+        turn_id: None,
+        turn_context_file: None,
+        turn_context: None,
+        response_kind: None,
+        publication_id: None,
         mentions: vec![],
         mention_back: true,
         no_mention: false,
@@ -418,7 +423,7 @@ async fn set_session_attention_stores_and_reads_back() {
         sessions.insert("sess-attn-1".to_string(), make_session("sess-attn-1"));
         let snapshot = sessions.clone();
         drop(sessions);
-        persist_sessions(&state.paths, &snapshot).await.unwrap();
+        persist_sessions(&state, &snapshot).await.unwrap();
     }
 
     // Set attention
@@ -451,7 +456,7 @@ async fn set_session_attention_rejects_invalid_kind() {
         sessions.insert("sess-attn-2".to_string(), make_session("sess-attn-2"));
         let snapshot = sessions.clone();
         drop(sessions);
-        persist_sessions(&state.paths, &snapshot).await.unwrap();
+        persist_sessions(&state, &snapshot).await.unwrap();
     }
 
     let result = set_session_attention(&state, "sess-attn-2", "invalid_kind", "reason").await;
@@ -474,7 +479,7 @@ async fn set_session_attention_rejects_empty_reason() {
         sessions.insert("sess-attn-3".to_string(), make_session("sess-attn-3"));
         let snapshot = sessions.clone();
         drop(sessions);
-        persist_sessions(&state.paths, &snapshot).await.unwrap();
+        persist_sessions(&state, &snapshot).await.unwrap();
     }
 
     let result = set_session_attention(&state, "sess-attn-3", "blocked", "  ").await;

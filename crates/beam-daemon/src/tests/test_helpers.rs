@@ -20,6 +20,8 @@ use reqwest::Client;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::RwLock;
 use tokio::sync::{Mutex, oneshot};
 
@@ -104,6 +106,37 @@ pub(crate) async fn start_mock_lark_server() -> String {
 /// can prove that a new card was created instead of an existing one patched.
 pub(crate) async fn start_mock_lark_server_unique_cards() -> String {
     start_mock_lark_server_with(true).await
+}
+
+/// A Lark-compatible endpoint that accepts the request, then closes the
+/// connection with a short body. Exercises the "provider accepted but the
+/// client never learned the result" path.
+pub(crate) async fn start_disconnect_after_accept_server() -> (String, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind disconnect server");
+    let addr = listener.local_addr().expect("disconnect addr");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(200), socket.read(&mut buf))
+                    .await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"code\":0",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (format!("http://{}", addr), requests)
 }
 
 async fn start_mock_lark_server_with(unique_card_ids: bool) -> String {
@@ -324,6 +357,7 @@ pub(crate) fn test_decision_workflow() -> WorkflowDefinition {
 
 pub(crate) fn make_session(session_id: &str) -> Session {
     Session {
+        worker_generation: 0,
         session_id: session_id.to_string(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -362,11 +396,11 @@ pub(crate) fn make_session(session_id: &str) -> Session {
         tui_toggled_indices: Vec::new(),
         pending_response_card_id: None,
         pending_response_card_state: None,
+        pending_response_card_turn_id: None,
         last_patched_response_card_id: None,
         terminal_url: None,
         last_final_output_turn_id: None,
         last_final_output: None,
-        last_explicit_send_at: None,
         adopted_from: None,
         bot_name: None,
         bot_open_id: None,
@@ -415,6 +449,7 @@ pub(crate) fn make_state(paths: BeamPaths, bots: HashMap<String, BotConfig>) -> 
         paths,
         started_at: Utc::now(),
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        session_writer: Arc::new(Mutex::new(())),
         workers: Arc::new(Mutex::new(HashMap::new())),
         worker_health: Arc::new(Mutex::new(HashMap::new())),
         attempt_resumes: Arc::new(Mutex::new(HashMap::new())),

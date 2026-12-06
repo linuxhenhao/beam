@@ -15,7 +15,7 @@ fn cron_ps(expr: String, display: String) -> ParsedSchedule {
         run_at: None,
         minutes: None,
         expr: Some(expr),
-        display,
+        display: format!("{display} (UTC)"),
     }
 }
 
@@ -389,6 +389,7 @@ mod tests {
         let parsed = parse_schedule("0 9 * * *").expect("cron");
         assert_eq!(parsed.kind, ParsedScheduleKind::Cron);
         assert_eq!(parsed.expr.as_deref(), Some("0 9 * * *"));
+        assert!(parsed.display.contains("UTC"), "{}", parsed.display);
     }
 
     #[test]
@@ -396,5 +397,10 @@ mod tests {
         let parsed = parse_natural_schedule("每日17:50 帮我看看AI新闻").expect("natural");
         assert_eq!(parsed.parsed.kind, ParsedScheduleKind::Cron);
         assert!(!parsed.prompt.is_empty());
+        assert!(
+            parsed.parsed.display.contains("UTC"),
+            "{}",
+            parsed.parsed.display
+        );
     }
 }

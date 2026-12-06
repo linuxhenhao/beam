@@ -63,6 +63,7 @@ async fn beam_schedule_read_only_lookup_finds_existing_task() {
             next_run_at: None,
             repeat: None,
             deliver: None,
+            enabled: None,
         },
     )
     .unwrap();
@@ -238,6 +239,7 @@ async fn reconcile_schedule_dangling_via_registry_finds_task() {
                 next_run_at: None,
                 repeat: None,
                 deliver: None,
+                enabled: None,
             },
         )
         .unwrap();

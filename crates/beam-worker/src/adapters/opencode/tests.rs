@@ -9,10 +9,13 @@ mod test_helpers;
 use super::OpenCodeState;
 use super::*;
 use crate::adapter::ResolveOutcome;
-use beam_core::FinalOutputKind;
+use crate::adapter::{OutputAttribution, PendingInputOccurrence, TurnInputContext};
 use std::fs;
 use std::process::Command;
 use test_helpers::*;
+
+#[path = "attribution_tests.rs"]
+mod attribution;
 
 // ---------------------------------------------------------------------------
 // Reader / poll tests
@@ -51,15 +54,27 @@ fn opencode_reader_finds_sessions_and_final_output() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
+    state.pending_inputs.push_back(PendingInputOccurrence {
+        turn_id: "turn-a".to_string(),
+        normalized_text: normalize_history_text("hello"),
+        boundary: Some(0),
+    });
     let first = state.poll().expect("first poll");
-    assert_eq!(first.final_output.as_deref(), Some("hi there"));
-    assert_eq!(first.final_output_kind, Some(FinalOutputKind::Bridge));
+    assert_eq!(first.completed_outputs.len(), 1);
+    assert_eq!(first.completed_outputs[0].content, "hi there");
+    assert!(matches!(
+        &first.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+    ));
     assert!(first.prompt_ready);
     assert_eq!(state.transcript_offset, 1500);
     let second = state.poll().expect("second poll");
-    assert!(second.final_output.is_none());
+    assert!(second.completed_outputs.is_empty());
     assert!(!second.prompt_ready);
     let _ = fs::remove_dir_all(root);
 }
@@ -79,15 +94,18 @@ fn opencode_reader_dedupes_repeat_final_output_and_recovers_offset() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     let first = state.poll().expect("first poll");
-    assert_eq!(first.final_output.as_deref(), Some("hi there"));
+    assert_eq!(first.completed_outputs.len(), 1);
+    assert_eq!(first.completed_outputs[0].content, "hi there");
     assert_eq!(state.transcript_offset, 1500);
 
-    append_user_submit(&db_path, "sess-1", "hello opencode", 1600, 1601);
     let second = state.poll().expect("second poll");
-    assert!(second.final_output.is_none());
+    assert!(second.completed_outputs.is_empty());
 
     let mut script = String::from(
         r#"
@@ -123,9 +141,14 @@ conn.commit()
         .expect("python3 available");
     assert!(status.success(), "failed to rewrite sqlite db");
 
+    state.pending_inputs.push_back(PendingInputOccurrence {
+        turn_id: "turn-fresh".to_string(),
+        normalized_text: normalize_history_text("fresh"),
+        boundary: Some(0),
+    });
     let third = state.poll().expect("third poll");
-    assert_eq!(third.final_output.as_deref(), Some("after truncate"));
-    assert_eq!(third.final_output_kind, Some(FinalOutputKind::Bridge));
+    assert_eq!(third.completed_outputs.len(), 1);
+    assert_eq!(third.completed_outputs[0].content, "after truncate");
     assert_eq!(state.transcript_offset, 2200);
     let _ = fs::remove_dir_all(root);
 }
@@ -189,6 +212,9 @@ conn.commit()
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     let backend = RecordingBackend::new(db_path.clone(), true, 1000);
@@ -257,6 +283,9 @@ conn.commit()
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     let backend = RecordingBackend::new(db_path.clone(), false, 1000);
@@ -291,6 +320,9 @@ fn opencode_source_resolution_no_candidates_returns_not_found() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     let resolution = current_source(&state);
@@ -317,6 +349,9 @@ fn opencode_source_resolution_single_candidate_returns_found_with_session_backfi
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     // poll should backfill cli_session_id when exactly one candidate
@@ -347,6 +382,9 @@ fn opencode_source_resolution_multiple_candidates_returns_ambiguous_no_auto_bind
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     // poll should NOT auto-bind when ambiguous
@@ -379,6 +417,9 @@ fn opencode_source_resolution_expected_session_id_exact_match_overrides_ambiguit
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     let resolution = current_source(&state_no_expect);
@@ -396,6 +437,9 @@ fn opencode_source_resolution_expected_session_id_exact_match_overrides_ambiguit
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     let resolution = current_source(&state_exact);
@@ -480,6 +524,9 @@ fn opencode_source_resolution_logs_prefer_recent_matching_session() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     let resolution = current_source(&state);
@@ -511,6 +558,9 @@ async fn opencode_write_input_returns_ambiguous_failure_for_multiple_candidates(
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     let backend = RecordingBackend::new(db_path.clone(), false, 1000);
@@ -589,14 +639,21 @@ async fn disambiguation_screen_matches_one_candidate_clearly_selects_it() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     // screen contains text unique to sess-a
     let backend = RecordingBackend::new(db_path.clone(), true, 2001)
         .with_target_session("sess-a")
         .with_screen("The tests all passed, 42 assertions succeeded.".to_string());
+    let context = TurnInputContext {
+        turn_id: "turn-a".to_string(),
+        context_path: None,
+    };
     let result = state
-        .write_input(&backend, "next command")
+        .write_input_with_context(&backend, "next command", &context)
         .await
         .expect("write input");
     assert!(result.submitted, "should auto-select sess-a and submit");
@@ -620,10 +677,17 @@ async fn disambiguation_screen_matches_one_candidate_clearly_selects_it() {
         3001,
     );
     let poll = state.poll().expect("poll");
-    assert_eq!(
-        poll.final_output.as_deref(),
-        Some("selected session answer")
-    );
+    let bound = poll
+        .completed_outputs
+        .iter()
+        .find(|output| {
+            matches!(
+                &output.attribution,
+                OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+            )
+        })
+        .expect("bound final output");
+    assert_eq!(bound.content, "selected session answer");
     let _ = fs::remove_dir_all(root);
 }
 
@@ -676,6 +740,9 @@ async fn disambiguation_screen_does_not_match_weakly_stays_ambiguous() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     // screen contains unrelated text – neither candidate will score well.
@@ -753,6 +820,9 @@ async fn disambiguation_expected_session_id_still_takes_priority() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: None,
     };
     // screen matches sess-two much better, but expected_session_id should win

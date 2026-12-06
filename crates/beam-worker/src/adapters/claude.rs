@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::io::Seek;
@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use beam_core::{FinalOutputKind, InitConfig};
+use beam_core::InitConfig;
 use serde_json::Value;
 
 use crate::adapter::{
-    Adapter, PendingTurnKind, PollResult, ResolveOutcome, SpawnSpec, SubmitResult,
-    TranscriptCursor, confirm_submit_loop, file_size, normalize_history_text, realpath_cwd,
+    Adapter, CompletedOutput, PendingInputOccurrence, PollResult, ResolveOutcome, SpawnSpec,
+    SubmitResult, TranscriptCursor, TurnBinding, TurnInputContext, completed_output_for_binding,
+    confirm_submit_loop, file_size, normalize_history_text, push_pending_input, realpath_cwd,
+    take_matching_pending_input, transcript_source_key,
 };
 use crate::backend::SessionBackend;
 
@@ -21,6 +23,16 @@ const CLAUDE_SUBMIT_MARKERS: [&str; 2] = [
     "\"role\":\"user\",\"content\":\"",
     "\"operation\":\"enqueue\"",
 ];
+
+const CLAUDE_FINAL_SILENCE: Duration = Duration::from_millis(1200);
+
+#[derive(Debug, Clone)]
+struct ClaudeActiveTurn {
+    binding: TurnBinding,
+    pending_text: Option<String>,
+    pending_source_key: Option<String>,
+    pending_since: Option<Instant>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ClaudeState {
@@ -30,13 +42,13 @@ pub(crate) struct ClaudeState {
     cli_cwd: String,
     cli_session_id: Option<String>,
     cursor: TranscriptCursor,
-    pending_final_text: Option<String>,
-    pending_final_since: Option<Instant>,
     adopt_mode: bool,
+    resume_mode: bool,
     adopt_restored_from_metadata: bool,
     adopt_preamble_emitted: bool,
-    pending_remote_user_inputs: VecDeque<String>,
-    active_turn: Option<PendingTurnKind>,
+    pending_inputs: VecDeque<PendingInputOccurrence>,
+    active: Option<ClaudeActiveTurn>,
+    emitted_output_sources: HashSet<String>,
 }
 
 fn state_from_init(init: &InitConfig) -> ClaudeState {
@@ -49,22 +61,33 @@ fn state_from_init(init: &InitConfig) -> ClaudeState {
         &init.working_dir,
         &data_dir,
     );
+    let resume_mode = init.resume || init.adopted_from.is_some();
+    let mut cursor = TranscriptCursor::new();
+    cursor.set_start_boundary(if resume_mode {
+        file_size(&session_jsonl)
+    } else {
+        0
+    });
     ClaudeState {
         data_dir,
         session_jsonl,
         cli_pid: None,
         cli_cwd: init.working_dir.clone(),
         cli_session_id: init.cli_session_id.clone(),
-        cursor: TranscriptCursor::new(),
-        pending_final_text: None,
-        pending_final_since: None,
+        cursor,
         adopt_mode: init.adopted_from.is_some(),
+        resume_mode,
         adopt_restored_from_metadata: init.adopt_restored_from_metadata,
         adopt_preamble_emitted: false,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
+        pending_inputs: VecDeque::new(),
+        active: None,
+        emitted_output_sources: HashSet::new(),
     }
 }
+
+#[cfg(test)]
+#[path = "claude_attribution_tests.rs"]
+mod attribution_tests;
 
 pub fn create(init: &InitConfig) -> Box<dyn Adapter> {
     Box::new(state_from_init(init))
@@ -97,12 +120,162 @@ impl Adapter for ClaudeState {
         backend: &dyn SessionBackend,
         content: &str,
     ) -> Result<SubmitResult> {
-        if self.adopt_mode {
-            self.pending_remote_user_inputs
-                .push_back(normalize_history_text(content));
+        self.submit_input(backend, content, None).await
+    }
+
+    async fn write_input_with_context(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: &TurnInputContext,
+    ) -> Result<SubmitResult> {
+        self.submit_input(backend, content, Some(context)).await
+    }
+
+    fn poll(&mut self) -> Result<PollResult> {
+        refresh_claude_pid_state(self);
+        if self.adopt_mode && !self.adopt_preamble_emitted {
+            let baseline = if self.adopt_restored_from_metadata {
+                None
+            } else {
+                baseline_claude_adopt_preamble(&self.session_jsonl)?
+            };
+            self.cursor.skip_to(file_size(&self.session_jsonl));
+            self.active = None;
+            self.adopt_preamble_emitted = true;
+            return Ok(PollResult {
+                cli_session_id: self.cli_session_id.clone(),
+                adopt_preamble: baseline,
+                ..Default::default()
+            });
         }
+        let path = self.session_jsonl.clone();
+        if self.cursor.start_boundary().is_none() {
+            self.cursor.set_start_boundary(if self.resume_mode {
+                file_size(&path)
+            } else {
+                0
+            });
+        }
+        let lines = self.cursor.drain_with_offsets(&path)?;
+        let mut completed_outputs = Vec::new();
+        for line in &lines {
+            let Ok(value) = serde_json::from_str::<Value>(&line.text) else {
+                continue;
+            };
+            let Some(role) = value.pointer("/message/role").and_then(Value::as_str) else {
+                continue;
+            };
+            match role {
+                "user" => {
+                    let text = extract_claude_message_text(&value);
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    // Seal the prior candidate at this verified turn boundary.
+                    self.seal_active(&mut completed_outputs);
+                    let normalized = normalize_history_text(&text);
+                    let binding = match take_matching_pending_input(
+                        &mut self.pending_inputs,
+                        &normalized,
+                        line.offset,
+                    ) {
+                        Some(occurrence) => TurnBinding::Bound {
+                            turn_id: occurrence.turn_id,
+                        },
+                        None if self.adopt_mode => TurnBinding::Local {
+                            user_text: Some(text),
+                        },
+                        None => TurnBinding::Unattributed {
+                            reason: "claude user event did not match a submitted turn".to_string(),
+                        },
+                    };
+                    self.active = Some(ClaudeActiveTurn {
+                        binding,
+                        pending_text: None,
+                        pending_source_key: None,
+                        pending_since: None,
+                    });
+                }
+                "assistant" => {
+                    let text = extract_claude_assistant_text(&value);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let source_key = transcript_source_key(&path, line.offset, &line.text);
+                    let active = self.active.get_or_insert_with(|| ClaudeActiveTurn {
+                        binding: if self.adopt_mode {
+                            TurnBinding::Local { user_text: None }
+                        } else {
+                            TurnBinding::Unattributed {
+                                reason: "claude assistant output had no user event".to_string(),
+                            }
+                        },
+                        pending_text: None,
+                        pending_source_key: None,
+                        pending_since: None,
+                    });
+                    active.pending_text = Some(text);
+                    active.pending_source_key = Some(source_key);
+                    active.pending_since = Some(Instant::now());
+                }
+                _ => {}
+            }
+        }
+
+        if self
+            .active
+            .as_ref()
+            .and_then(|active| active.pending_since)
+            .is_some_and(|since| since.elapsed() >= CLAUDE_FINAL_SILENCE)
+        {
+            self.seal_active(&mut completed_outputs);
+        }
+
+        let mut result = PollResult {
+            cli_session_id: self.cli_session_id.clone(),
+            completed_outputs,
+            ..Default::default()
+        };
+        result.prompt_ready = !result.completed_outputs.is_empty();
+        Ok(result)
+    }
+
+    fn on_spawned(&mut self, child_pid: Option<u32>) {
+        self.cli_pid = child_pid;
+    }
+}
+
+impl ClaudeState {
+    fn seal_active(&mut self, completed_outputs: &mut Vec<CompletedOutput>) {
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        let (Some(text), Some(source_key)) = (active.pending_text, active.pending_source_key)
+        else {
+            return;
+        };
+        if !self.emitted_output_sources.insert(source_key.clone()) {
+            return;
+        }
+        completed_outputs.push(completed_output_for_binding(
+            text,
+            active.binding,
+            source_key,
+        ));
+    }
+
+    async fn submit_input(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: Option<&TurnInputContext>,
+    ) -> Result<SubmitResult> {
         refresh_claude_pid_state(self);
         let base_byte = file_size(&self.session_jsonl);
+        if self.cursor.start_boundary().is_none() {
+            self.cursor.set_start_boundary(base_byte);
+        }
         let lines: Vec<&str> = content.split('\n').collect();
         for (index, line) in lines.iter().enumerate() {
             if !line.is_empty() {
@@ -123,6 +296,16 @@ impl Adapter for ClaudeState {
         })
         .await?;
         if confirmed {
+            if let Some(context) = context {
+                push_pending_input(
+                    &mut self.pending_inputs,
+                    PendingInputOccurrence {
+                        turn_id: context.turn_id.clone(),
+                        normalized_text: normalize_history_text(content),
+                        boundary: Some(base_byte),
+                    },
+                );
+            }
             return Ok(SubmitResult {
                 submitted: true,
                 cli_session_id: self.cli_session_id.clone(),
@@ -134,101 +317,6 @@ impl Adapter for ClaudeState {
             cli_session_id: self.cli_session_id.clone(),
             failure_reason: Some("Claude transcript did not confirm submit".to_string()),
         })
-    }
-
-    fn poll(&mut self) -> Result<PollResult> {
-        refresh_claude_pid_state(self);
-        if self.adopt_mode && !self.adopt_preamble_emitted {
-            let baseline = if self.adopt_restored_from_metadata {
-                None
-            } else {
-                baseline_claude_adopt_preamble(&self.session_jsonl)?
-            };
-            self.cursor.skip_to(file_size(&self.session_jsonl));
-            self.pending_final_text = None;
-            self.pending_final_since = None;
-            self.adopt_preamble_emitted = true;
-            return Ok(PollResult {
-                cli_session_id: self.cli_session_id.clone(),
-                final_output: None,
-                final_output_kind: None,
-                final_output_user_text: None,
-                adopt_preamble: baseline,
-                prompt_ready: false,
-            });
-        }
-        let path = self.session_jsonl.clone();
-        let lines = self.cursor.drain(&path)?;
-        for line in &lines {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if let Some(role) = value.pointer("/message/role").and_then(Value::as_str) {
-                match role {
-                    "user" if self.adopt_mode => {
-                        let text = extract_claude_message_text(&value);
-                        if !text.trim().is_empty() {
-                            let normalized = normalize_history_text(&text);
-                            let kind = if self
-                                .pending_remote_user_inputs
-                                .front()
-                                .map(|expected| *expected == normalized)
-                                .unwrap_or(false)
-                            {
-                                let _ = self.pending_remote_user_inputs.pop_front();
-                                PendingTurnKind::Remote
-                            } else {
-                                PendingTurnKind::Local { user_text: text }
-                            };
-                            self.active_turn = Some(kind);
-                        }
-                    }
-                    "assistant" => {
-                        let text = extract_claude_assistant_text(&value);
-                        if !text.is_empty() {
-                            if self.adopt_mode && self.active_turn.is_none() {
-                                self.active_turn = Some(PendingTurnKind::LocalHeadless);
-                            }
-                            self.pending_final_text = Some(text);
-                            self.pending_final_since = Some(Instant::now());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let mut result = PollResult {
-            cli_session_id: self.cli_session_id.clone(),
-            final_output: None,
-            final_output_kind: None,
-            final_output_user_text: None,
-            adopt_preamble: None,
-            prompt_ready: false,
-        };
-        if let (Some(text), Some(since)) = (&self.pending_final_text, self.pending_final_since)
-            && since.elapsed() >= Duration::from_millis(1200)
-            && let Some(emitted) = self.cursor.emit_if_new(text)
-        {
-            let kind = self.active_turn.take();
-            result.final_output = Some(emitted);
-            match kind {
-                Some(PendingTurnKind::Local { user_text }) => {
-                    result.final_output_kind = Some(FinalOutputKind::LocalTurn);
-                    result.final_output_user_text = Some(user_text);
-                }
-                Some(PendingTurnKind::LocalHeadless) => {
-                    result.final_output_kind = Some(FinalOutputKind::LocalTurnHeadless);
-                }
-                _ => {}
-            }
-            result.prompt_ready = true;
-        }
-        Ok(result)
-    }
-
-    fn on_spawned(&mut self, child_pid: Option<u32>) {
-        self.cli_pid = child_pid;
     }
 }
 
@@ -407,14 +495,20 @@ fn baseline_claude_adopt_preamble(path: &Path) -> Result<Option<(String, String)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
+    use crate::adapter::OutputAttribution;
     use beam_core::FinalOutputKind;
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("beam-claude-{}-{}", name, uuid::Uuid::new_v4()))
+    }
+
+    fn age_active_final(state: &mut ClaudeState) {
+        let active = state.active.as_mut().expect("active turn");
+        active.pending_since = Some(Instant::now() - Duration::from_millis(1300));
     }
 
     #[test]
@@ -429,39 +523,6 @@ mod tests {
             }
         });
         assert_eq!(extract_claude_assistant_text(&value), "first\n\nsecond");
-    }
-
-    #[test]
-    fn emits_stable_assistant_text() {
-        let path = temp_path("claude.jsonl");
-        std::fs::write(
-            &path,
-            "{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ready\"}]}}\n",
-        )
-        .unwrap();
-        let mut state = ClaudeState {
-            data_dir: PathBuf::new(),
-            session_jsonl: path.clone(),
-            cli_pid: None,
-            cli_cwd: ".".to_string(),
-            cli_session_id: Some("sid".to_string()),
-            cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
-            adopt_mode: false,
-            adopt_restored_from_metadata: false,
-            adopt_preamble_emitted: false,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
-        };
-        let first = state.poll().unwrap();
-        assert!(first.final_output.is_none());
-        assert!(!first.prompt_ready);
-        state.pending_final_since = Some(Instant::now() - Duration::from_millis(1300));
-        let second = state.poll().unwrap();
-        assert_eq!(second.final_output.as_deref(), Some("ready"));
-        assert!(second.prompt_ready);
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -482,23 +543,23 @@ mod tests {
             cli_cwd: ".".to_string(),
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
+            pending_inputs: VecDeque::new(),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
         let first = state.poll().unwrap();
         assert_eq!(
             first.adopt_preamble,
             Some(("ask".to_string(), "answer".to_string()))
         );
-        assert!(first.final_output.is_none());
+        assert!(first.completed_outputs.is_empty());
         let second = state.poll().unwrap();
         assert!(second.adopt_preamble.is_none());
-        assert!(second.final_output.is_none());
+        assert!(second.completed_outputs.is_empty());
         let _ = std::fs::remove_file(path);
     }
 
@@ -520,21 +581,32 @@ mod tests {
             cli_cwd: ".".to_string(),
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: true,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
+            pending_inputs: VecDeque::new(),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
         let first = state.poll().unwrap();
-        assert!(first.final_output.is_none());
-        state.pending_final_since = Some(Instant::now() - Duration::from_millis(1300));
+        assert!(first.completed_outputs.is_empty());
+        age_active_final(&mut state);
         let second = state.poll().unwrap();
-        assert_eq!(second.final_output.as_deref(), Some("local answer"));
-        assert_eq!(second.final_output_kind, Some(FinalOutputKind::LocalTurn));
-        assert_eq!(second.final_output_user_text.as_deref(), Some("local ask"));
+        assert_eq!(second.completed_outputs.len(), 1);
+        assert_eq!(second.completed_outputs[0].content, "local answer");
+        assert!(matches!(
+            &second.completed_outputs[0].attribution,
+            OutputAttribution::Local { .. }
+        ));
+        assert_eq!(
+            second.completed_outputs[0].kind,
+            Some(FinalOutputKind::LocalTurn)
+        );
+        assert_eq!(
+            second.completed_outputs[0].user_text.as_deref(),
+            Some("local ask")
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -553,24 +625,25 @@ mod tests {
             cli_cwd: ".".to_string(),
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: true,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
+            pending_inputs: VecDeque::new(),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
         let first = state.poll().unwrap();
-        assert!(first.final_output.is_none());
-        state.pending_final_since = Some(Instant::now() - Duration::from_millis(1300));
+        assert!(first.completed_outputs.is_empty());
+        age_active_final(&mut state);
         let second = state.poll().unwrap();
-        assert_eq!(second.final_output.as_deref(), Some("headless answer"));
+        assert_eq!(second.completed_outputs.len(), 1);
+        assert_eq!(second.completed_outputs[0].content, "headless answer");
         assert_eq!(
-            second.final_output_kind,
+            second.completed_outputs[0].kind,
             Some(FinalOutputKind::LocalTurnHeadless)
         );
-        assert_eq!(second.final_output_user_text, None);
+        assert_eq!(second.completed_outputs[0].user_text, None);
         let _ = std::fs::remove_file(path);
     }
 
@@ -592,23 +665,29 @@ mod tests {
             cli_cwd: ".".to_string(),
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: true,
-            pending_remote_user_inputs: VecDeque::from([crate::adapter::normalize_history_text(
-                "remote ask",
-            )]),
-            active_turn: None,
+            pending_inputs: VecDeque::from([PendingInputOccurrence {
+                turn_id: "turn-remote".to_string(),
+                normalized_text: crate::adapter::normalize_history_text("remote ask"),
+                boundary: None,
+            }]),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
         let first = state.poll().unwrap();
-        assert!(first.final_output.is_none());
-        state.pending_final_since = Some(Instant::now() - Duration::from_millis(1300));
+        assert!(first.completed_outputs.is_empty());
+        age_active_final(&mut state);
         let second = state.poll().unwrap();
-        assert_eq!(second.final_output.as_deref(), Some("remote answer"));
-        assert_eq!(second.final_output_kind, None);
-        assert_eq!(second.final_output_user_text, None);
+        assert_eq!(second.completed_outputs.len(), 1);
+        assert_eq!(second.completed_outputs[0].content, "remote answer");
+        assert!(matches!(
+            &second.completed_outputs[0].attribution,
+            OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-remote"
+        ));
+        assert_eq!(second.completed_outputs[0].kind, None);
         let _ = std::fs::remove_file(path);
     }
 
@@ -630,20 +709,20 @@ mod tests {
             cli_cwd: ".".to_string(),
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: true,
             adopt_preamble_emitted: false,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
+            pending_inputs: VecDeque::new(),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
         let first = state.poll().unwrap();
         assert!(first.adopt_preamble.is_none());
-        assert!(first.final_output.is_none());
+        assert!(first.completed_outputs.is_empty());
         let second = state.poll().unwrap();
         assert!(second.adopt_preamble.is_none());
-        assert!(second.final_output.is_none());
+        assert!(second.completed_outputs.is_empty());
         let _ = std::fs::remove_file(path);
     }
 
@@ -657,17 +736,17 @@ mod tests {
             cli_cwd: ".".to_string(),
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: false,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
+            pending_inputs: VecDeque::new(),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
 
         let round1 = state.poll().unwrap();
-        assert!(round1.final_output.is_none());
+        assert!(round1.completed_outputs.is_empty());
 
         std::fs::write(
             &path,
@@ -676,7 +755,7 @@ mod tests {
         .unwrap();
 
         let round2 = state.poll().unwrap();
-        assert!(round2.final_output.is_none());
+        assert!(round2.completed_outputs.is_empty());
 
         std::fs::write(
             &path,
@@ -686,15 +765,15 @@ mod tests {
         .unwrap();
 
         let round3 = state.poll().unwrap();
-        assert!(round3.final_output.is_none());
+        assert!(round3.completed_outputs.is_empty());
 
-        state.pending_final_since = Some(Instant::now() - Duration::from_millis(1300));
+        age_active_final(&mut state);
         let round4 = state.poll().unwrap();
-        assert_eq!(round4.final_output.as_deref(), Some("turn1 answer"));
+        assert_eq!(round4.completed_outputs.len(), 1);
+        assert_eq!(round4.completed_outputs[0].content, "turn1 answer");
         assert!(round4.prompt_ready);
 
-        state.pending_final_text = None;
-        state.pending_final_since = None;
+        state.active = None;
 
         std::fs::write(
             &path,
@@ -706,11 +785,12 @@ mod tests {
         .unwrap();
 
         let round5 = state.poll().unwrap();
-        assert!(round5.final_output.is_none());
+        assert!(round5.completed_outputs.is_empty());
 
-        state.pending_final_since = Some(Instant::now() - Duration::from_millis(1300));
+        age_active_final(&mut state);
         let round6 = state.poll().unwrap();
-        assert_eq!(round6.final_output.as_deref(), Some("turn2 answer"));
+        assert_eq!(round6.completed_outputs.len(), 1);
+        assert_eq!(round6.completed_outputs[0].content, "turn2 answer");
 
         let _ = std::fs::remove_file(path);
     }
@@ -771,13 +851,13 @@ mod tests {
             cli_cwd: cwd_str.clone(),
             cli_session_id: None,
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: false,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
+            pending_inputs: VecDeque::new(),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
 
         // poll calls refresh_claude_pid_state internally
@@ -813,13 +893,13 @@ mod tests {
             cli_cwd: "/orig/cwd".to_string(),
             cli_session_id: Some("orig-sid".to_string()),
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: false,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
+            pending_inputs: VecDeque::new(),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
         let session_jsonl_before = state.session_jsonl.clone();
         let cli_session_id_before = state.cli_session_id.clone();
@@ -881,13 +961,13 @@ mod tests {
             cli_cwd: cwd_str.clone(),
             cli_session_id: None,
             cursor: TranscriptCursor::new(),
-            pending_final_text: None,
-            pending_final_since: None,
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
-            pending_remote_user_inputs: VecDeque::new(),
-            active_turn: None,
+            pending_inputs: VecDeque::new(),
+            active: None,
+            emitted_output_sources: HashSet::new(),
         };
 
         let first = state.poll().unwrap();
@@ -897,12 +977,12 @@ mod tests {
             Some(("adopt question".to_string(), "adopt response".to_string())),
             "preamble should be from pid-resolved transcript"
         );
-        assert!(first.final_output.is_none());
+        assert!(first.completed_outputs.is_empty());
 
         // Second poll should absorb history (preamble already emitted)
         let second = state.poll().unwrap();
         assert!(second.adopt_preamble.is_none());
-        assert!(second.final_output.is_none());
+        assert!(second.completed_outputs.is_empty());
 
         let _ = std::fs::remove_dir_all(&cwd_dir);
         let _ = std::fs::remove_dir_all(&data_dir);

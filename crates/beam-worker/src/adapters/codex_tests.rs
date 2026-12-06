@@ -1,10 +1,9 @@
 #[cfg(test)]
 use super::*;
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
-use beam_core::FinalOutputKind;
-
+use crate::adapter::OutputAttribution;
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("beam-codex-{}-{}", name, uuid::Uuid::new_v4()))
 }
@@ -30,6 +29,17 @@ fn history_match_finds_submitted_text() {
     )
     .unwrap();
     let found = codex_history_match(&path, &HistoryBoundary::Byte(0), "hello\r\nworld").unwrap();
+    assert_eq!(found.as_deref(), Some("s1"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn history_match_trims_submitted_whitespace() {
+    // Codex stores the composer text trimmed; a prompt with surrounding
+    // whitespace must still confirm against the stored line.
+    let path = temp_path("history-trim").with_extension("jsonl");
+    std::fs::write(&path, "{\"text\":\"hello codex\",\"session_id\":\"s1\"}\n").unwrap();
+    let found = codex_history_match(&path, &HistoryBoundary::Byte(0), "  hello codex \n").unwrap();
     assert_eq!(found.as_deref(), Some("s1"));
     let _ = std::fs::remove_file(path);
 }
@@ -134,149 +144,6 @@ fn single_entry_jsonl_history_still_uses_byte_boundary() {
     let _ = std::fs::remove_file(path);
 }
 
-/// Traex TUI stand-in: shows an idle composer and appends the accepted submit
-/// to its JSONL history, exactly like the real CLI does on Enter.
-struct TraexSubmitBackend {
-    history_path: PathBuf,
-    record_submit: bool,
-}
-
-#[async_trait::async_trait]
-impl crate::backend::SessionBackend for TraexSubmitBackend {
-    async fn spawn(
-        &self,
-        _bin: &str,
-        _args: &[String],
-        _opts: crate::backend::SpawnOpts,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn send_text(&self, _text: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn send_enter(&self) -> anyhow::Result<()> {
-        if !self.record_submit {
-            return Ok(());
-        }
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.history_path)?;
-        writeln!(
-            file,
-            "{{\"text\":\"hello traex\",\"session_id\":\"019c6e27-e55b-73d1-87d8-4e01f1f75043\"}}"
-        )?;
-        Ok(())
-    }
-    async fn send_special_keys(&self, _keys: &[String]) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn paste_text(&self, _text: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn write_raw(&self, _text: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn raw_input(&self, _text: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn capture_viewport(&self) -> anyhow::Result<String> {
-        Ok("› \n  deepseek-v4-flash\n".to_string())
-    }
-    async fn capture_current_screen(&self) -> anyhow::Result<String> {
-        self.capture_viewport().await
-    }
-    async fn is_alive(&self) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-    async fn child_pid(&self) -> anyhow::Result<Option<u32>> {
-        Ok(None)
-    }
-    async fn kill(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn destroy_session(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn cursor_position(&self) -> anyhow::Result<Option<(u16, u16)>> {
-        Ok(None)
-    }
-    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<String> {
-        let (tx, rx) = tokio::sync::broadcast::channel(1);
-        drop(tx);
-        rx
-    }
-}
-
-#[tokio::test]
-async fn traex_write_input_confirms_from_jsonl_history() {
-    let home = temp_path("traex-home");
-    let history_path = home.join(".trae/cli/history.jsonl");
-    std::fs::create_dir_all(history_path.parent().expect("history parent"))
-        .expect("create traex history dir");
-    let init = crate::adapter::test_support::test_init("traex");
-    let mut state = create_state_with_paths(&init, history_path.clone(), home.join(".traex/cli"));
-    let backend = TraexSubmitBackend {
-        history_path: history_path.clone(),
-        record_submit: true,
-    };
-
-    let submit = state
-        .write_input(&backend, "hello traex")
-        .await
-        .expect("write_input");
-
-    assert!(
-        submit.submitted,
-        "a submit present in the traex JSONL history must be confirmed: {:?}",
-        submit.failure_reason
-    );
-    assert_eq!(
-        submit.cli_session_id.as_deref(),
-        Some("019c6e27-e55b-73d1-87d8-4e01f1f75043")
-    );
-    assert_eq!(
-        state.cli_session_id.as_deref(),
-        submit.cli_session_id.as_deref()
-    );
-    assert!(
-        submit.failure_reason.is_none(),
-        "a confirmed submit must not report a failure: {:?}",
-        submit.failure_reason
-    );
-    let _ = std::fs::remove_dir_all(home);
-}
-
-#[tokio::test]
-async fn traex_write_input_still_reports_failure_without_a_history_entry() {
-    // The failure hint stays for input that really was not submitted: if the
-    // history never records the text, the turn must not look accepted.
-    let home = temp_path("traex-home-unconfirmed");
-    let history_path = home.join(".trae/cli/history.jsonl");
-    std::fs::create_dir_all(history_path.parent().expect("history parent"))
-        .expect("create traex history dir");
-    let init = crate::adapter::test_support::test_init("traex");
-    let mut state = create_state_with_paths(&init, history_path.clone(), home.join(".traex/cli"));
-    let backend = TraexSubmitBackend {
-        history_path,
-        record_submit: false,
-    };
-
-    let submit = state
-        .write_input(&backend, "hello traex")
-        .await
-        .expect("write_input");
-
-    assert!(!submit.submitted);
-    let reason = submit.failure_reason.unwrap_or_default();
-    assert!(
-        reason.contains("Traex did not accept the input"),
-        "unexpected failure reason: {reason}"
-    );
-    let _ = std::fs::remove_dir_all(home);
-}
-
 #[test]
 fn latest_session_uses_beam_session_marker() {
     let path = temp_path("latest-history.jsonl");
@@ -326,83 +193,23 @@ fn emits_final_output_from_rollout() {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: false,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: false,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
     let result = state.poll().unwrap();
-    assert_eq!(result.final_output.as_deref(), Some("done"));
+    assert_eq!(result.completed_outputs.len(), 1);
+    assert_eq!(result.completed_outputs[0].content, "done");
+    assert!(matches!(
+        &result.completed_outputs[0].attribution,
+        OutputAttribution::Unattributed { .. }
+    ));
     assert!(result.prompt_ready);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn adopt_emits_preamble_once_and_absorbs_history() {
-    let path = temp_path("codex-adopt-rollout.jsonl");
-    std::fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"ask\"}]}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}}\n"
-            ),
-        )
-        .unwrap();
-    let mut state = CodexState {
-        label: "Codex",
-        home_dir: PathBuf::new(),
-        history_path: PathBuf::new(),
-        rollout_path: Some(path.clone()),
-        cli_pid: None,
-        cli_session_id: Some("sid".to_string()),
-        cursor: TranscriptCursor::new(),
-        adopt_mode: true,
-        adopt_restored_from_metadata: false,
-        adopt_preamble_emitted: false,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
-    };
-    let first = state.poll().unwrap();
-    assert_eq!(
-        first.adopt_preamble,
-        Some(("ask".to_string(), "answer".to_string()))
-    );
-    assert!(first.final_output.is_none());
-    let second = state.poll().unwrap();
-    assert!(second.adopt_preamble.is_none());
-    assert!(second.final_output.is_none());
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn adopt_emits_local_turn_when_user_text_is_not_from_daemon() {
-    let path = temp_path("codex-adopt-local-rollout.jsonl");
-    std::fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"local ask\"}]}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"local answer\"}]}}\n"
-            ),
-        )
-        .unwrap();
-    let mut state = CodexState {
-        label: "Codex",
-        home_dir: PathBuf::new(),
-        history_path: PathBuf::new(),
-        rollout_path: Some(path.clone()),
-        cli_pid: None,
-        cli_session_id: Some("sid".to_string()),
-        cursor: TranscriptCursor::new(),
-        adopt_mode: true,
-        adopt_restored_from_metadata: false,
-        adopt_preamble_emitted: true,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
-    };
-    let result = state.poll().unwrap();
-    assert_eq!(result.final_output.as_deref(), Some("local answer"));
-    assert_eq!(result.final_output_kind, Some(FinalOutputKind::LocalTurn));
-    assert_eq!(result.final_output_user_text.as_deref(), Some("local ask"));
     let _ = std::fs::remove_file(path);
 }
 
@@ -426,17 +233,26 @@ fn adopt_keeps_remote_turn_as_bridge_output() {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: true,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: true,
-        pending_remote_user_inputs: VecDeque::from([crate::adapter::normalize_history_text(
-            "remote ask",
-        )]),
-        active_turn: None,
+        pending_inputs: VecDeque::from([PendingInputOccurrence {
+            turn_id: "turn-remote".to_string(),
+            normalized_text: crate::adapter::normalize_history_text("remote ask"),
+            boundary: None,
+        }]),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
     let result = state.poll().unwrap();
-    assert_eq!(result.final_output.as_deref(), Some("remote answer"));
-    assert_eq!(result.final_output_kind, None);
-    assert_eq!(result.final_output_user_text, None);
+    assert_eq!(result.completed_outputs.len(), 1);
+    assert!(matches!(
+        &result.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-remote"
+    ));
+    assert_eq!(result.completed_outputs[0].kind, None);
     let _ = std::fs::remove_file(path);
 }
 
@@ -460,17 +276,21 @@ fn adopt_restored_absorbs_history_without_preamble() {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: true,
+        resume_mode: false,
         adopt_restored_from_metadata: true,
         adopt_preamble_emitted: false,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
     let first = state.poll().unwrap();
     assert!(first.adopt_preamble.is_none());
-    assert!(first.final_output.is_none());
+    assert!(first.completed_outputs.is_empty());
     let second = state.poll().unwrap();
     assert!(second.adopt_preamble.is_none());
-    assert!(second.final_output.is_none());
+    assert!(second.completed_outputs.is_empty());
     let _ = std::fs::remove_file(path);
 }
 
@@ -486,14 +306,18 @@ fn bridge_queue_final_answer_detection_across_turns() {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: false,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: false,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
 
     let empty = state.poll().unwrap();
-    assert!(empty.final_output.is_none());
+    assert!(empty.completed_outputs.is_empty());
 
     std::fs::write(
             &path,
@@ -505,7 +329,7 @@ fn bridge_queue_final_answer_detection_across_turns() {
         .unwrap();
 
     let partial = state.poll().unwrap();
-    assert!(partial.final_output.is_none());
+    assert!(partial.completed_outputs.is_empty());
 
     std::fs::write(
             &path,
@@ -518,10 +342,9 @@ fn bridge_queue_final_answer_detection_across_turns() {
         .unwrap();
 
     let done = state.poll().unwrap();
-    assert_eq!(done.final_output.as_deref(), Some("turn1 result"));
+    assert_eq!(done.completed_outputs.len(), 1);
+    assert_eq!(done.completed_outputs[0].content, "turn1 result");
     assert!(done.prompt_ready);
-
-    let _ = state.cursor.emit_if_new("turn1 result");
 
     std::fs::write(
             &path,
@@ -536,9 +359,194 @@ fn bridge_queue_final_answer_detection_across_turns() {
         .unwrap();
 
     let second_turn = state.poll().unwrap();
-    assert_eq!(second_turn.final_output.as_deref(), Some("turn2 result"));
+    assert_eq!(second_turn.completed_outputs.len(), 1);
+    assert_eq!(second_turn.completed_outputs[0].content, "turn2 result");
     assert!(second_turn.prompt_ready);
 
+    let _ = std::fs::remove_file(path);
+}
+
+fn managed_state(path: &Path) -> CodexState {
+    CodexState {
+        label: "Codex",
+        home_dir: PathBuf::new(),
+        history_path: PathBuf::new(),
+        rollout_path: Some(path.to_path_buf()),
+        cli_pid: None,
+        cli_session_id: Some("sid".to_string()),
+        cursor: TranscriptCursor::new(),
+        adopt_mode: false,
+        resume_mode: false,
+        adopt_restored_from_metadata: false,
+        adopt_preamble_emitted: false,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
+    }
+}
+
+fn adopt_state(path: &Path) -> CodexState {
+    CodexState {
+        adopt_mode: true,
+        resume_mode: false,
+        adopt_preamble_emitted: true,
+        ..managed_state(path)
+    }
+}
+
+fn pending(turn_id: &str, text: &str, boundary: Option<u64>) -> PendingInputOccurrence {
+    PendingInputOccurrence {
+        turn_id: turn_id.to_string(),
+        normalized_text: crate::adapter::normalize_history_text(text),
+        boundary,
+    }
+}
+
+#[test]
+fn queued_identical_inputs_bind_both_finals_in_one_drain() {
+    let path = temp_path("codex-two-identical-turns.jsonl");
+    let mut state = managed_state(&path);
+    state.pending_inputs = VecDeque::from([
+        pending("turn-a", "same ask", Some(0)),
+        pending("turn-b", "same ask", Some(0)),
+    ]);
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"same ask\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"same answer\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"same ask\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"same answer\"}]}}\n",
+        ),
+    )
+    .unwrap();
+
+    let result = state.poll().unwrap();
+    assert_eq!(result.completed_outputs.len(), 2);
+    assert_eq!(result.completed_outputs[0].content, "same answer");
+    assert_eq!(result.completed_outputs[1].content, "same answer");
+    assert!(matches!(
+        &result.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+    ));
+    assert!(matches!(
+        &result.completed_outputs[1].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-b"
+    ));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn queued_b_input_before_a_final_does_not_steal_a_output() {
+    let path = temp_path("codex-queued-steer.jsonl");
+    let mut state = managed_state(&path);
+    state.pending_inputs = VecDeque::from([
+        pending("turn-a", "ask a", Some(0)),
+        pending("turn-b", "ask b", Some(0)),
+    ]);
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"ask a\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"ask b\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer a\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer b\"}]}}\n",
+        ),
+    )
+    .unwrap();
+
+    let result = state.poll().unwrap();
+    assert_eq!(result.completed_outputs.len(), 2);
+    assert_eq!(result.completed_outputs[0].content, "answer a");
+    assert!(matches!(
+        &result.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+    ));
+    assert_eq!(result.completed_outputs[1].content, "answer b");
+    assert!(matches!(
+        &result.completed_outputs[1].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-b"
+    ));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn replayed_transcript_source_is_suppressed() {
+    let path = temp_path("codex-replay.jsonl");
+    let mut state = managed_state(&path);
+    state.pending_inputs = VecDeque::from([pending("turn-a", "ask", Some(0))]);
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"ask\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}}\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(state.poll().unwrap().completed_outputs.len(), 1);
+
+    // Force a re-read of the same transcript occurrence, with a new turn
+    // appended after it.
+    state
+        .pending_inputs
+        .push_back(pending("turn-b", "ask b", Some(0)));
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"ask\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"ask b\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer b\"}]}}\n",
+        ),
+    )
+    .unwrap();
+    state.cursor.skip_to(0);
+    let replay = state.poll().unwrap();
+    assert_eq!(
+        replay.completed_outputs.len(),
+        1,
+        "the replayed A final must be suppressed while B still emits"
+    );
+    assert_eq!(replay.completed_outputs[0].content, "answer b");
+    assert!(matches!(
+        &replay.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-b"
+    ));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn adopted_mode_binds_remote_and_keeps_local_outputs_local() {
+    let path = temp_path("codex-adopt-bound-local.jsonl");
+    let mut state = adopt_state(&path);
+    state.pending_inputs = VecDeque::from([pending("turn-remote", "remote ask", Some(0))]);
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"remote ask\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"remote answer\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"local ask\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"local answer\"}]}}\n",
+        ),
+    )
+    .unwrap();
+
+    let result = state.poll().unwrap();
+    assert_eq!(result.completed_outputs.len(), 2);
+    assert!(matches!(
+        &result.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-remote"
+    ));
+    assert!(matches!(
+        &result.completed_outputs[1].attribution,
+        OutputAttribution::Local { .. }
+    ));
+    assert_eq!(
+        result.completed_outputs[1].user_text.as_deref(),
+        Some("local ask")
+    );
     let _ = std::fs::remove_file(path);
 }
 
@@ -632,10 +640,14 @@ fn poll_with_rollout_resolved_by_pid_emits_preamble_without_cwd_fallback() {
         cli_session_id: Some("pid-resolved-sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: true,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: false,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
     let result = state.poll().unwrap();
     assert_eq!(
@@ -648,7 +660,7 @@ fn poll_with_rollout_resolved_by_pid_emits_preamble_without_cwd_fallback() {
         Some("pid-resolved-sid"),
         "cli_session_id should come from pid resolution"
     );
-    assert!(result.final_output.is_none());
+    assert!(result.completed_outputs.is_empty());
     let _ = std::fs::remove_file(path);
 }
 

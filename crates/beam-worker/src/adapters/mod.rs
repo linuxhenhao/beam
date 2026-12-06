@@ -108,9 +108,17 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         for spec in beam_core::cli_specs::CLI_SPECS {
+            let init = test_init(spec.cli_id);
+            let adapter = create_adapter(&init).unwrap_or_else(|err| {
+                panic!(
+                    "CLI_SPECS entry {} has no adapter factory: {err}",
+                    spec.cli_id
+                )
+            });
+            let spawn = adapter.build_spawn_spec(&init);
             assert!(
-                create_adapter(&test_init(spec.cli_id)).is_ok(),
-                "CLI_SPECS entry {} has no adapter factory",
+                !spawn.bin.trim().is_empty(),
+                "CLI_SPECS entry {} built an empty spawn binary",
                 spec.cli_id
             );
         }

@@ -48,6 +48,10 @@ pub(crate) struct AppState {
     pub(crate) paths: BeamPaths,
     pub(crate) started_at: chrono::DateTime<Utc>,
     pub(crate) sessions: Arc<Mutex<HashMap<String, Session>>>,
+    /// Serializes session-store writes. Each writer clones the live map while
+    /// holding this lock so an older snapshot can never be written after a
+    /// newer one.
+    pub(crate) session_writer: Arc<Mutex<()>>,
     pub(crate) workers: Arc<Mutex<HashMap<String, WorkerHandle>>>,
     pub(crate) worker_health: Arc<Mutex<HashMap<String, WorkerHealthEntry>>>,
     pub(crate) attempt_resumes: Arc<Mutex<HashMap<String, AttemptResumeEntry>>>,
@@ -72,6 +76,7 @@ pub(crate) struct AppState {
 pub(crate) struct WorkerHandle {
     pub(crate) child: Child,
     pub(crate) stdin: Arc<Mutex<ChildStdin>>,
+    pub(crate) generation: u64,
 }
 
 /// Daemon-side view of a worker's liveness, fed by `WorkerToDaemon::Heartbeat`
@@ -376,6 +381,8 @@ pub(crate) struct PendingResponsePatchMarker {
     pub(crate) created_at: String,
     #[serde(default)]
     pub(crate) patched_at: Option<String>,
+    pub(crate) turn_id: Option<String>,
+    pub(crate) publication_id: Option<String>,
 }
 
 pub(crate) const FINAL_OUTPUT_RETRY_BACKOFF_MS: [u64; 3] = [0, 5_000, 15_000];

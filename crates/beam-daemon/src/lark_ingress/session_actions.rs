@@ -9,59 +9,22 @@ pub(crate) async fn send_input(
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<SessionInputRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    ensure_worker_for_session(&state, &session_id)
+    let session = {
+        let sessions = state.sessions.lock().await;
+        sessions
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "session not found".to_string()))?
+    };
+    let turn = turn_runtime::begin_local_input_turn(&state, &session)
         .await
         .map_err(internal_error)?;
-    let turn_id = next_session_turn_id();
-    // Atomically persist last_cli_input and the new current_turn_id in a
-    // single write, BEFORE begin_lark_turn_card.  This ensures that the
-    // daemon already has the new turn_id for the CAS guard when the
-    // coordinator processes TurnStarted and sends the first screenshot
-    // upload, rejecting any stale uploads from the prior turn.
-    {
-        let snapshot = {
-            let mut sessions = state.sessions.lock().await;
-            let session = sessions
-                .get_mut(&session_id)
-                .ok_or_else(|| (StatusCode::NOT_FOUND, "session not found".to_string()))?;
-            session.last_cli_input = Some(req.content.clone());
-            session.current_turn_id = Some(turn_id.clone());
-            sessions.clone()
-        };
-        persist_sessions(&state.paths, &snapshot)
-            .await
-            .map_err(internal_error)?;
-    }
-    if let Err(err) = begin_lark_turn_card(&state, &session_id, "starting").await {
-        warn!("failed to begin lark turn card for {}: {}", session_id, err);
-    }
-    let msg = if req.raw {
-        DaemonToWorker::RawInput {
-            content: req.content,
-            turn_id,
-        }
-    } else {
-        DaemonToWorker::Message {
-            content: req.content,
-            turn_id,
-        }
-    };
-    if let Err(err) = send_worker_message(&state.workers, &session_id, &msg).await {
-        // The worker died between ensure_worker_for_session and the send
-        // (e.g. killed; broken pipe already removed the stale handle).
-        // Respawn (resume) once and retry the same turn: the message never
-        // reached the CLI, so resending it cannot duplicate a turn.
-        warn!(
-            "[{}] send to worker failed ({}), respawning worker and retrying once",
-            session_id, err
-        );
-        ensure_worker_for_session(&state, &session_id)
-            .await
-            .map_err(internal_error)?;
-        send_worker_message(&state.workers, &session_id, &msg)
-            .await
-            .map_err(internal_error)?;
-    }
+    turn_runtime::project_input_turn(&state, &session_id, &turn, &req.content)
+        .await
+        .map_err(internal_error)?;
+    turn_runtime::send_input_with_turn(state, session_id, req, turn)
+        .await
+        .map_err(internal_error)?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -98,7 +61,7 @@ pub(crate) async fn close_session(
         }
         sessions.clone()
     };
-    persist_sessions(&state.paths, &snapshot)
+    persist_sessions(&state, &snapshot)
         .await
         .map_err(internal_error)?;
     if let Err(err) = clear_pending_response_patch_marker(&state.paths, &session_id).await {
@@ -168,7 +131,7 @@ pub(crate) async fn restart_session(
             }
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
@@ -181,6 +144,7 @@ pub(crate) async fn restart_session(
 
     let prompt_turn_id = (!req.prompt.is_empty()).then(next_session_turn_id);
     let init = InitConfig {
+        worker_generation: 0,
         prompt: req.prompt,
         prompt_turn_id,
         resume: false,
@@ -221,7 +185,7 @@ pub(crate) async fn resume_session(
             clear_pending_response_tracking(entry);
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
@@ -234,6 +198,7 @@ pub(crate) async fn resume_session(
 
     let prompt_turn_id = (!req.prompt.is_empty()).then(next_session_turn_id);
     let init = InitConfig {
+        worker_generation: 0,
         prompt: req.prompt,
         prompt_turn_id,
         resume: true,
@@ -329,6 +294,7 @@ pub(crate) async fn adopt_zellij_session(
         .map(|bot| bot.lark_app_secret.clone())
         .unwrap_or_default();
     let session = Session {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -367,11 +333,11 @@ pub(crate) async fn adopt_zellij_session(
         tui_toggled_indices: Vec::new(),
         pending_response_card_id: None,
         pending_response_card_state: None,
+        pending_response_card_turn_id: None,
         last_patched_response_card_id: None,
         terminal_url: None,
         last_final_output_turn_id: None,
         last_final_output: None,
-        last_explicit_send_at: None,
         adopted_from: Some(adopted_from.clone()),
         bot_name: None,
         bot_open_id: None,
@@ -390,12 +356,13 @@ pub(crate) async fn adopt_zellij_session(
             sessions.insert(session_id.clone(), session.clone());
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
 
     let init = InitConfig {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -437,9 +404,9 @@ pub(crate) async fn final_output(
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<FinalOutputRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<(StatusCode, Json<SendResponse>), (StatusCode, String)> {
     match handle_final_output_request(&state, &session_id, req).await {
-        Ok(()) => Ok(StatusCode::ACCEPTED),
+        Ok(response) => Ok((StatusCode::ACCEPTED, Json(response))),
         Err(err) => Err((StatusCode::BAD_REQUEST, err.to_string())),
     }
 }
@@ -647,24 +614,30 @@ pub(crate) async fn dispatch_event_outcome(
                         ));
                     }
                 }
+                let turn = turn_runtime::begin_lark_input_turn(state, &session, parsed)
+                    .await
+                    .map_err(internal_error)?;
                 let snapshot = {
                     let mut sessions = state.sessions.lock().await;
                     if let Some(entry) = sessions.get_mut(&session.session_id) {
                         update_session_from_lark_message(entry, parsed);
+                        entry.current_turn_id = Some(turn.turn_id.clone());
+                        entry.last_cli_input = Some(text.to_string());
                         if entry.locale.is_none() {
                             entry.locale = Some(inferred_locale.to_string());
                         }
                     }
                     sessions.clone()
                 };
-                let _ = persist_sessions(&state.paths, &snapshot).await;
-                let _ = send_input(
-                    State(state.clone()),
-                    AxumPath(session.session_id.clone()),
-                    Json(SessionInputRequest {
+                let _ = persist_sessions(state, &snapshot).await;
+                let _ = turn_runtime::send_input_with_turn(
+                    state.clone(),
+                    session.session_id.clone(),
+                    SessionInputRequest {
                         content: text,
                         raw: true,
-                    }),
+                    },
+                    turn,
                 )
                 .await;
                 return Ok(Json(serde_json::json!({ "ok": true, "reused": true })));
@@ -682,17 +655,22 @@ pub(crate) async fn dispatch_event_outcome(
                         ));
                     }
                 }
+                let turn = turn_runtime::begin_lark_input_turn(state, &session, parsed)
+                    .await
+                    .map_err(internal_error)?;
                 let snapshot = {
                     let mut sessions = state.sessions.lock().await;
                     if let Some(entry) = sessions.get_mut(&session.session_id) {
                         update_session_from_lark_message(entry, parsed);
+                        entry.current_turn_id = Some(turn.turn_id.clone());
+                        entry.last_cli_input = Some(text.to_string());
                         if entry.locale.is_none() {
                             entry.locale = Some(inferred_locale.to_string());
                         }
                     }
                     sessions.clone()
                 };
-                let _ = persist_sessions(&state.paths, &snapshot).await;
+                let _ = persist_sessions(state, &snapshot).await;
                 let session_locale = snapshot
                     .get(&session.session_id)
                     .and_then(|entry| entry.locale.as_deref())
@@ -735,13 +713,14 @@ pub(crate) async fn dispatch_event_outcome(
                     reuse_content = format!("{}\n\n{}", context, reuse_content);
                 }
 
-                let _ = send_input(
-                    State(state.clone()),
-                    AxumPath(session.session_id.clone()),
-                    Json(SessionInputRequest {
+                let _ = turn_runtime::send_input_with_turn(
+                    state.clone(),
+                    session.session_id.clone(),
+                    SessionInputRequest {
                         content: reuse_content,
                         raw: false,
-                    }),
+                    },
+                    turn,
                 )
                 .await;
                 return Ok(Json(serde_json::json!({ "ok": true, "reused": true })));

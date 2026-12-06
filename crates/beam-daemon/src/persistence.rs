@@ -22,15 +22,30 @@ pub(crate) fn load_bot_configs(paths: &BeamPaths) -> Result<HashMap<String, BotC
     }
 }
 
+/// Persist the live session map.
+///
+/// The caller-provided snapshot is intentionally ignored: the map is cloned
+/// *after* taking the ordering lock, so two concurrent writers cannot commit
+/// an older snapshot after a newer one. Mutations are still made in memory
+/// first, matching the existing call sites, but the durable commit always
+/// reflects the latest admitted state.
 pub(crate) async fn persist_sessions(
+    state: &AppState,
+    _snapshot: &HashMap<String, Session>,
+) -> Result<()> {
+    let _writer = state.session_writer.lock().await;
+    let snapshot = state.sessions.lock().await.clone();
+    write_session_store(&state.paths, snapshot).await
+}
+
+pub(crate) async fn write_session_store(
     paths: &BeamPaths,
-    sessions: &HashMap<String, Session>,
+    sessions: HashMap<String, Session>,
 ) -> Result<()> {
     tokio::fs::create_dir_all(paths.sessions_dir()).await?;
-    let tmp = paths.session_store_json().with_extension("json.tmp");
-    let payload = serde_json::to_vec_pretty(sessions)?;
-    tokio::fs::write(&tmp, payload).await?;
-    tokio::fs::rename(tmp, paths.session_store_json()).await?;
+    let path = paths.session_store_json();
+    tokio::task::spawn_blocking(move || beam_core::persist::atomic_write_json(&path, &sessions))
+        .await??;
     Ok(())
 }
 
@@ -103,4 +118,30 @@ pub(crate) async fn save_recent_lark_events(
     let _ =
         tokio::task::spawn_blocking(move || beam_core::persist::atomic_write_json(&path, &entries))
             .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_helpers::{make_session, make_state, maybe_remove_dir, temp_paths};
+
+    #[tokio::test]
+    async fn persist_sessions_writes_live_map_not_caller_snapshot() {
+        let paths = temp_paths("persist-live-map");
+        let state = make_state(paths.clone(), HashMap::new());
+        state
+            .sessions
+            .lock()
+            .await
+            .insert("live-session".to_string(), make_session("live-session"));
+
+        // A stale/empty snapshot must not erase a session already admitted to
+        // the live map.
+        let stale = HashMap::new();
+        persist_sessions(&state, &stale).await.unwrap();
+
+        let loaded = load_sessions(&paths).await.unwrap();
+        assert!(loaded.contains_key("live-session"));
+        maybe_remove_dir(&paths.root().to_path_buf());
+    }
 }

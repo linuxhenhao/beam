@@ -591,6 +591,7 @@ mod tests {
             sessions.insert(
                 "sess-1".to_string(),
                 Session {
+                    worker_generation: 0,
                     session_id: "sess-1".to_string(),
                     backend_kind: BackendKind::Zellij,
                     herdr_session: None,
@@ -629,11 +630,11 @@ mod tests {
                     tui_toggled_indices: Vec::new(),
                     pending_response_card_id: None,
                     pending_response_card_state: None,
+                    pending_response_card_turn_id: None,
                     last_patched_response_card_id: None,
                     terminal_url: None,
                     last_final_output_turn_id: None,
                     last_final_output: None,
-                    last_explicit_send_at: None,
                     adopted_from: None,
                     model: None,
                     locale: None,
@@ -680,6 +681,7 @@ mod tests {
             paths,
             started_at: Utc::now(),
             sessions: Arc::new(Mutex::new(sessions)),
+            session_writer: Arc::new(Mutex::new(())),
             workers: Arc::new(Mutex::new(HashMap::new())),
             worker_health: Arc::new(Mutex::new(HashMap::new())),
             attempt_resumes: Arc::new(Mutex::new(HashMap::new())),

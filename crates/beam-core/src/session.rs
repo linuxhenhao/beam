@@ -149,6 +149,9 @@ pub struct Session {
     pub pending_response_card_id: Option<String>,
     #[serde(default)]
     pub pending_response_card_state: Option<PendingResponseCardState>,
+    /// Turn that owns the pending response card. A delayed final for another
+    /// turn must not patch it.
+    pub pending_response_card_turn_id: Option<String>,
     #[serde(default)]
     pub last_patched_response_card_id: Option<String>,
     #[serde(default)]
@@ -157,14 +160,6 @@ pub struct Session {
     pub last_final_output_turn_id: Option<String>,
     #[serde(default)]
     pub last_final_output: Option<String>,
-    /// Timestamp of the most recent explicit `beam send` (structured final output).
-    /// Set by `handle_final_output_request`; NOT set by worker bridge delivery.
-    /// Used by `should_skip_worker_final_output` to suppress duplicate worker
-    /// output when the model already sent the same content via explicit send.
-    /// Minimal botmux-equivalent: botmux records turn-sends markers; Beam only
-    /// needs a single timestamp for the 10-minute dedupe window.
-    #[serde(default)]
-    pub last_explicit_send_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub adopted_from: Option<AdoptedFrom>,
     #[serde(default)]
@@ -213,51 +208,52 @@ pub struct Session {
     /// New/restart sessions with no input remain None.
     #[serde(default)]
     pub current_turn_id: Option<String>,
+    /// Monotonic worker generation. Incremented and persisted before a newly
+    /// spawned worker is accepted; every IPC event from that worker carries
+    /// this generation so events from a replaced worker cannot mutate the
+    /// replacement's state.
+    pub worker_generation: u64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn base_session_json(extra: &str) -> String {
+        format!(
+            r#"{{
+                "session_id": "test-sess",
+                "title": "test",
+                "chat_id": "chat-1",
+                "root_message_id": "root-1",
+                "scope": "thread",
+                "status": "active",
+                "created_at": "2025-01-01T00:00:00Z",
+                "lark_app_id": "app-1",
+                "owner_open_id": "ou_owner",
+                "worker_generation": 0
+                {extra}
+            }}"#
+        )
+    }
+
     #[test]
-    fn session_deser_old_data_without_quote_target_sender_open_id() {
-        // Old session JSON (before quote_target_sender_open_id was added)
-        // must deserialize with the field defaulting to None.
-        let json = r#"{
-            "session_id": "test-sess-1",
-            "title": "test",
-            "chat_id": "chat-1",
-            "root_message_id": "root-1",
-            "scope": "thread",
-            "status": "active",
-            "created_at": "2025-01-01T00:00:00Z",
-            "lark_app_id": "app-1",
-            "owner_open_id": "ou_owner"
-        }"#;
-        let session: Session = serde_json::from_str(json).expect("should deserialize old session");
-        assert_eq!(session.session_id, "test-sess-1");
+    fn session_deser_defaults_optional_projections() {
+        let json = base_session_json("");
+        let session: Session = serde_json::from_str(&json).expect("should deserialize session");
         assert_eq!(session.owner_open_id.as_deref(), Some("ou_owner"));
         assert_eq!(
             session.quote_target_sender_open_id, None,
             "old sessions without the field should default to None"
         );
+        assert_eq!(session.agent_attention, None);
+        assert_eq!(session.current_turn_id, None);
     }
 
     #[test]
     fn session_deser_with_quote_target_sender_open_id() {
-        let json = r#"{
-            "session_id": "test-sess-2",
-            "title": "test",
-            "chat_id": "chat-1",
-            "root_message_id": "root-1",
-            "scope": "thread",
-            "status": "active",
-            "created_at": "2025-01-01T00:00:00Z",
-            "lark_app_id": "app-1",
-            "owner_open_id": "ou_owner",
-            "quote_target_sender_open_id": "ou_sender"
-        }"#;
-        let session: Session = serde_json::from_str(json).expect("should deserialize session");
+        let json = base_session_json(r#", "quote_target_sender_open_id": "ou_sender""#);
+        let session: Session = serde_json::from_str(&json).expect("should deserialize session");
         assert_eq!(session.owner_open_id.as_deref(), Some("ou_owner"));
         assert_eq!(
             session.quote_target_sender_open_id.as_deref(),
@@ -267,47 +263,15 @@ mod tests {
     }
 
     #[test]
-    fn session_deser_old_data_without_agent_attention() {
-        // Old session JSON (before agent_attention was added)
-        // must deserialize with the field defaulting to None.
-        let json = r#"{
-            "session_id": "test-sess-3",
-            "title": "test",
-            "chat_id": "chat-1",
-            "root_message_id": "root-1",
-            "scope": "thread",
-            "status": "active",
-            "created_at": "2025-01-01T00:00:00Z",
-            "lark_app_id": "app-1",
-            "owner_open_id": "ou_owner"
-        }"#;
-        let session: Session = serde_json::from_str(json).expect("should deserialize old session");
-        assert_eq!(session.session_id, "test-sess-3");
-        assert_eq!(
-            session.agent_attention, None,
-            "old sessions without the field should default to None"
-        );
-    }
-
-    #[test]
     fn session_deser_with_agent_attention() {
-        let json = r#"{
-            "session_id": "test-sess-4",
-            "title": "test",
-            "chat_id": "chat-1",
-            "root_message_id": "root-1",
-            "scope": "thread",
-            "status": "active",
-            "created_at": "2025-01-01T00:00:00Z",
-            "lark_app_id": "app-1",
-            "owner_open_id": "ou_owner",
-            "agent_attention": {
+        let json = base_session_json(
+            r#", "agent_attention": {
                 "kind": "blocked",
                 "reason": "need approval",
                 "at": "2025-06-01T12:00:00Z"
-            }
-        }"#;
-        let session: Session = serde_json::from_str(json).expect("should deserialize session");
+            }"#,
+        );
+        let session: Session = serde_json::from_str(&json).expect("should deserialize session");
         let aa = session
             .agent_attention
             .as_ref()
@@ -318,30 +282,28 @@ mod tests {
     }
 
     #[test]
-    fn session_deser_old_data_without_current_turn_id() {
-        // Old session JSON (before current_turn_id was added)
-        // must deserialize with the field defaulting to None.
-        let json = r#"{
-            "session_id": "test-sess-5",
-            "title": "test",
-            "chat_id": "chat-1",
-            "root_message_id": "root-1",
-            "scope": "thread",
-            "status": "active",
-            "created_at": "2025-01-01T00:00:00Z",
-            "lark_app_id": "app-1"
-        }"#;
-        let session: Session = serde_json::from_str(json).expect("should deserialize old session");
-        assert_eq!(
-            session.current_turn_id, None,
-            "old sessions without the field should default to None"
+    fn session_deser_with_current_turn_and_series_fields() {
+        let json = base_session_json(
+            r#", "current_turn_id": "turn-abc",
+                "pending_response_card_turn_id": "turn-abc""#,
         );
+        let session: Session = serde_json::from_str(&json).expect("should deserialize session");
+        assert_eq!(
+            session.current_turn_id.as_deref(),
+            Some("turn-abc"),
+            "new sessions should preserve current_turn_id"
+        );
+        assert_eq!(
+            session.pending_response_card_turn_id.as_deref(),
+            Some("turn-abc")
+        );
+        assert_eq!(session.worker_generation, 0);
     }
 
     #[test]
-    fn session_deser_with_current_turn_id() {
-        let json = r#"{
-            "session_id": "test-sess-6",
+    fn session_deser_rejects_json_without_worker_generation() {
+        let missing_generation = r#"{
+            "session_id": "test-sess-8",
             "title": "test",
             "chat_id": "chat-1",
             "root_message_id": "root-1",
@@ -349,13 +311,13 @@ mod tests {
             "status": "active",
             "created_at": "2025-01-01T00:00:00Z",
             "lark_app_id": "app-1",
-            "current_turn_id": "turn-abc"
+            "pending_response_card_turn_id": null
         }"#;
-        let session: Session = serde_json::from_str(json).expect("should deserialize session");
-        assert_eq!(
-            session.current_turn_id.as_deref(),
-            Some("turn-abc"),
-            "new sessions should preserve current_turn_id"
+        let err = serde_json::from_str::<Session>(missing_generation)
+            .expect_err("old session JSON must not silently default");
+        assert!(
+            err.to_string().contains("worker_generation"),
+            "unexpected error: {err}"
         );
     }
 }

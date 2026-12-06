@@ -102,6 +102,35 @@ impl BeamPaths {
         self.root.join("schedules-output")
     }
 
+    /// Directory for authoritative schedule control records (configuration,
+    /// pause/delete intent, active run and settled run ids).
+    pub fn schedule_controls_dir(&self) -> PathBuf {
+        self.state_dir().join("schedule-controls")
+    }
+
+    /// One control record per schedule task id.
+    pub fn schedule_control_json(&self, task_id: &str) -> PathBuf {
+        self.schedule_controls_dir()
+            .join(format!("{}.json", encode_id_segment(task_id)))
+    }
+
+    /// Directory for durable schedule run history, including terminal output
+    /// and settlement evidence.
+    pub fn schedule_runs_dir(&self) -> PathBuf {
+        self.state_dir().join("schedule-runs")
+    }
+
+    pub fn schedule_run_json(&self, run_id: &str) -> PathBuf {
+        self.schedule_runs_dir()
+            .join(format!("{}.json", encode_id_segment(run_id)))
+    }
+
+    /// Stable per-run output file used for Local delivery.
+    pub fn schedule_run_output_path(&self, run_id: &str) -> PathBuf {
+        self.schedule_runs_dir()
+            .join(format!("{}.output.md", encode_id_segment(run_id)))
+    }
+
     pub fn runtime_state_json(&self) -> PathBuf {
         self.run_dir().join("daemon.json")
     }
@@ -212,4 +241,53 @@ impl BeamPaths {
     pub fn recent_dirs_json(&self) -> PathBuf {
         self.state_dir().join("recent-dirs.json")
     }
+
+    pub fn turns_dir(&self) -> PathBuf {
+        self.state_dir().join("turns")
+    }
+
+    /// Directory for one session's turn records. Unsafe id characters are
+    /// percent-encoded so a caller-supplied id cannot escape `turns/`.
+    pub fn session_turns_dir(&self, session_id: &str) -> PathBuf {
+        self.turns_dir().join(encode_id_segment(session_id))
+    }
+
+    pub fn turn_record_json(&self, session_id: &str, turn_id: &str) -> PathBuf {
+        self.session_turns_dir(session_id)
+            .join(format!("{}.json", encode_id_segment(turn_id)))
+    }
+
+    /// Directory for per-turn final publication ledgers, keyed by session.
+    pub fn turn_deliveries_dir(&self) -> PathBuf {
+        self.state_dir().join("turn-deliveries")
+    }
+
+    /// Directory for one session's turn delivery ledgers. Unsafe id characters
+    /// are percent-encoded so a caller-supplied id cannot escape the root.
+    pub fn session_turn_deliveries_dir(&self, session_id: &str) -> PathBuf {
+        self.turn_deliveries_dir()
+            .join(encode_id_segment(session_id))
+    }
+
+    pub fn turn_delivery_json(&self, session_id: &str, turn_id: &str) -> PathBuf {
+        self.session_turn_deliveries_dir(session_id)
+            .join(format!("{}.json", encode_id_segment(turn_id)))
+    }
+
+    pub fn turn_delivery_lock(&self, session_id: &str, turn_id: &str) -> PathBuf {
+        self.session_turn_deliveries_dir(session_id)
+            .join(format!("{}.lock", encode_id_segment(turn_id)))
+    }
+}
+
+fn encode_id_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }

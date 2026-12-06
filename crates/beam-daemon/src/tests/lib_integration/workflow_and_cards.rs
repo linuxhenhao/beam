@@ -209,6 +209,7 @@ async fn dashboard_auth_helpers_support_header_and_cookie_tokens() {
         paths: paths.clone(),
         started_at: Utc::now(),
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        session_writer: Arc::new(Mutex::new(())),
         workers: Arc::new(Mutex::new(HashMap::new())),
         worker_health: Arc::new(Mutex::new(HashMap::new())),
         attempt_resumes: Arc::new(Mutex::new(HashMap::new())),
@@ -281,6 +282,7 @@ async fn beam_schedule_host_executor_creates_task_and_returns_task_id() {
         paths: paths.clone(),
         started_at: Utc::now(),
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        session_writer: Arc::new(Mutex::new(())),
         workers: Arc::new(Mutex::new(HashMap::new())),
         worker_health: Arc::new(Mutex::new(HashMap::new())),
         shutdown: Arc::new(Mutex::new(Some(shutdown_tx))),
@@ -356,6 +358,60 @@ async fn beam_schedule_host_executor_creates_task_and_returns_task_id() {
         other => panic!("unexpected outcome: {other:?}"),
     }
     assert!(paths.schedules_json().exists());
+    let workflow_task_id =
+        derive_workflow_idempotency_key("flow-a", "rev-1", "run-1", "node-1", "attempt-1");
+    let canonical: std::collections::BTreeMap<String, beam_core::ScheduledTask> =
+        serde_json::from_str(&std::fs::read_to_string(paths.schedules_json()).unwrap()).unwrap();
+    assert!(canonical.contains_key(&workflow_task_id));
+
+    // HTTP creation with the same canonical input must hit the same map and
+    // return the workflow-created task instead of creating a duplicate.
+    let http_input = beam_core::CreateTaskInput {
+        id: Some(workflow_task_id.clone()),
+        name: "schedule-demo daily 9am".to_string(),
+        schedule: "0 9 * * *".to_string(),
+        parsed: beam_core::ParsedSchedule {
+            kind: beam_core::ParsedScheduleKind::Cron,
+            run_at: None,
+            minutes: None,
+            expr: Some("0 9 * * *".to_string()),
+            display: "0 9 * * *".to_string(),
+        },
+        prompt: "Schedule demo: run workflow self-check.".to_string(),
+        working_dir: "/tmp/beam-schedule-demo".to_string(),
+        chat_id: "oc_workflow_demo".to_string(),
+        root_message_id: None,
+        scope: Some("thread".to_string()),
+        chat_type: None,
+        lark_app_id: None,
+        creator_chat_id: None,
+        creator_root_message_id: None,
+        creator_lark_app_id: None,
+        next_run_at: None,
+        repeat: None,
+        deliver: None,
+        enabled: None,
+    };
+    let (status, Json(created)) = create_schedule_api(
+        State(state.clone()),
+        Json(serde_json::to_value(&http_input).unwrap()),
+    )
+    .await
+    .expect("http create shares workflow task");
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["id"], workflow_task_id);
+    assert_eq!(beam_core::list_tasks(&paths).expect("list").len(), 1);
+
+    let mut conflicting = http_input;
+    conflicting.prompt = "different prompt".to_string();
+    let (status, message) = create_schedule_api(
+        State(state.clone()),
+        Json(serde_json::to_value(&conflicting).unwrap()),
+    )
+    .await
+    .expect_err("different canonical input conflicts");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(message.contains("IdempotencyConflict"), "{message}");
     maybe_remove_dir(&paths.root().to_path_buf());
 }
 

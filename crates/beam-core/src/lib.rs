@@ -10,10 +10,14 @@ pub mod logging;
 pub mod paths;
 pub mod permissions;
 pub mod persist;
+pub mod schedule_cron;
 pub mod schedule_parser;
+pub mod schedule_run_store;
 pub mod schedule_store;
 pub mod session;
 pub mod triggers;
+pub mod turn;
+pub mod turn_store;
 pub mod workflow;
 pub mod workflow_actions;
 pub mod workflow_binding;
@@ -39,8 +43,9 @@ pub const DEFAULT_TERMINAL_ROWS: u16 = 50;
 pub use api::{
     ApiHealth, AttemptResumeEndResponse, AttemptResumeRequest, AttemptResumeStartResponse,
     AttentionRequest, BotSummary, CreateSessionRequest, DaemonOverview, DaemonRuntimeState,
-    FinalOutputRequest, MentionTarget, RestartSessionRequest, ResumeSessionRequest, SessionGroup,
-    SessionInputRequest, SessionLocateInfo, SessionSummary, TerminalInfo,
+    FinalOutputRequest, MentionTarget, ResponseKind, RestartSessionRequest, ResumeSessionRequest,
+    SendResponse, SendSource, SessionGroup, SessionInputRequest, SessionLocateInfo, SessionSummary,
+    TerminalInfo,
 };
 pub use ask::{AskOption, AskQuestion, AskRequest, AskResult, legacy_selected};
 pub use backend_kind::BackendKind;
@@ -51,7 +56,8 @@ pub use config::{
 };
 pub use ipc::{
     CliUsageLimitKind, CliUsageLimitState, DaemonToWorker, DisplayMode, FinalOutputKind,
-    InitConfig, ScreenStatus, TermActionKey, TranscriptChoice, TuiPromptOption, WorkerToDaemon,
+    InitConfig, ScreenStatus, TermActionKey, TranscriptChoice, TuiPromptOption,
+    WorkerEventEnvelope, WorkerToDaemon,
 };
 pub use paths::BeamPaths;
 pub use permissions::{
@@ -59,16 +65,30 @@ pub use permissions::{
     is_owner,
 };
 pub use schedule_parser::{ParsedNaturalSchedule, parse_natural_schedule, parse_schedule};
+pub use schedule_run_store::{
+    ClaimBlocked, ClaimOutcome, ClaimRequest, ClaimResult, ClaimTrigger, FrozenExecutionConfig,
+    RunDeliveryState, RunExecutionState, RunSettlement, RunTrigger, ScheduleControl, ScheduleRun,
+    SettlementOutcome, SettlementState, automatic_run_id, claim_run, get_control, get_run,
+    list_controls, manual_run_id, mark_run_spawned, reconcile_control_and_map, save_local_output,
+    settle_run_if_current,
+};
 pub use schedule_store::{
     CreateTaskInput, ParsedSchedule, ParsedScheduleKind, ScheduleChatType, ScheduleDeliver,
     ScheduleRepeat, ScheduleStoreError, ScheduleTaskUpdate, ScheduledTask, append_output_log,
-    create_task, get_task, list_tasks, mark_run, remove_task, update_task,
+    create_task, get_task, list_tasks, remove_task, update_task, validate_create_task_input,
 };
 pub use session::{
     AdoptedFrom, AgentAttention, ChatMode, PendingResponseCardState, Session, SessionScope,
     SessionStatus,
 };
 pub use triggers::{custom_trigger_rest, resolve_custom_trigger, resolve_trigger_message};
+pub use turn::{
+    DispatchState, TranscriptBinding, TurnContext, TurnExecutionState, TurnOrigin, TurnRecord,
+    TurnReplyContext,
+};
+pub use turn_store::{
+    read_turn_record, turn_record_path, turn_records_for_session, write_turn_record,
+};
 pub use workflow::{EventDraft, EventLog, WorkflowActor, WorkflowEventEnvelope};
 pub use workflow_actions::{
     CompleteActivityCancelInput, CompleteNodeCancelInput, CompleteRunCancelInput, CreateWaitInput,

@@ -139,7 +139,7 @@ fn parse_ready_session(line: &str) -> Option<String> {
 fn make_init_json(session_id: &str, working_dir: &str) -> String {
     let wd = working_dir.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
-        r#"{{"session_id":"{}","title":"test","chat_id":"test","root_message_id":"test","working_dir":"{}","cli_id":"codex","cli_bin":"codex","cli_args":[],"prompt":"","resume":false,"lark_app_id":"local","lark_app_secret":""}}"#,
+        r#"{{"session_id":"{}","title":"test","chat_id":"test","root_message_id":"test","working_dir":"{}","cli_id":"codex","cli_bin":"codex","cli_args":[],"prompt":"","resume":false,"lark_app_id":"local","lark_app_secret":"","worker_generation":0}}"#,
         session_id, wd
     )
 }

@@ -35,12 +35,14 @@ mod opencode_adopt_resolver;
 mod persistence;
 mod prompt;
 mod route_handlers;
+mod schedule_runtime;
 mod session_cards;
 mod session_creation;
 mod terminal_auth;
 mod terminal_proxy;
 pub mod test_hooks;
 mod trigger_log;
+mod turn_runtime;
 mod utils;
 mod webhook_key;
 mod webhook_lifecycle;
@@ -59,20 +61,67 @@ mod workflow_resume;
 mod workflow_runtime_driver;
 mod zellij_adopt;
 mod zellij_web;
-
 // Re-export daemon types (used across modules and externally)
 pub use daemon_types::RunOptions;
 pub(crate) use daemon_types::*;
-
 // Re-export workflow catalog items for backward compatibility (used by route handlers and tests)
 pub(crate) use workflow_catalog::*;
 // Re-export workflow execution items for backward compatibility (used by route handlers and tests)
 pub(crate) use workflow_execution::*;
 // Re-export workflow resume items for backward compatibility (used by route handlers and tests)
+use anyhow::{Context, Result};
 pub(crate) use api_token::*;
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderMap, StatusCode},
+    middleware,
+    response::{IntoResponse, Redirect},
+    routing::{get, get_service, post, put},
+};
+use base64::Engine;
+use beam_core::{
+    AdoptedFrom, AgentAttention, ApiHealth, AttemptResumeRequest, AttentionRequest, BackendKind,
+    BeamPaths, BotConfig, BotSummary, ChatMode, CliUsageLimitState, ColdWorkflowRun, Config,
+    CreateSessionRequest, CustomTrigger, DaemonOverview, DaemonRuntimeState, DaemonToWorker,
+    DispatchState, DisplayMode, EventDraft, EventLog, EventWindowOpts, FinalOutputKind,
+    FinalOutputRequest, InitConfig, PendingResponseCardState, RestartSessionRequest,
+    ResumeSessionRequest, RunChatBinding, RunStatus, ScreenStatus, SendResponse, Session,
+    SessionGroup, SessionInputRequest, SessionLocateInfo, SessionScope, SessionStatus,
+    SessionSummary, TalkEvaluation, TermActionKey, TranscriptChoice, TuiPromptOption, TurnOrigin,
+    TurnRecord, TurnReplyContext, WaitResolution, WorkerEventEnvelope, WorkerToDaemon,
+    WorkflowActor, WorkflowOutputRef, can_operate, evaluate_talk, parse_workflow_definition,
+    read_event_window, read_run_events_pure, read_run_snapshot, resolve_custom_trigger,
+    resolve_trigger_message, scan_cold_workflow_runs, turn_records_for_session, write_turn_record,
+};
+use chrono::Utc;
 pub(crate) use connector_runtime::*;
+use connector_store::{
+    ConnectorDefinition, ConnectorLifecycleExtractors, ConnectorLoggingPolicy,
+    ConnectorPromptEnvelope, ConnectorRateLimit, ConnectorTarget, ConnectorVerify,
+    delete_connector, get_connector, list_connectors, upsert_connector,
+};
+#[cfg(test)]
+use dashboard_support::{
+    WebhookTriggerRecord, extract_dashboard_token, write_webhook_trigger_records,
+};
+use dashboard_support::{
+    dashboard_gate, dashboard_token_is_valid, load_observed_bot_open_ids_for_app,
+    load_observed_bots_for_chat, mint_dashboard_token, read_webhook_trigger_records,
+    record_observed_bots,
+};
 pub(crate) use external_host_watcher::*;
+use feishu_sdk::{
+    card::CardAction,
+    core as feishu_core,
+    event::{
+        Event, EventDispatcher, EventDispatcherConfig, EventHandler, EventHandlerResult, EventResp,
+    },
+    ws::{StreamClient, StreamConfig},
+};
 pub(crate) use final_output::*;
+use hmac::{Hmac, KeyInit, Mac};
 pub(crate) use ip_resolver::*;
 pub(crate) use lark_api_helpers::*;
 pub(crate) use lark_card_builders::*;
@@ -88,66 +137,12 @@ pub(crate) use lark_security::*;
 pub(crate) use lark_session_cards::*;
 pub(crate) use opencode_adopt_resolver::*;
 pub(crate) use persistence::*;
+use reqwest::Client;
 pub(crate) use route_handlers::*;
+pub(crate) use schedule_runtime::*;
+use serde_json::Value;
 pub(crate) use session_cards::*;
 pub(crate) use session_creation::*;
-pub(crate) use utils::*;
-pub(crate) use worker_lifecycle::*;
-pub(crate) use workflow_approval_cards::*;
-pub(crate) use workflow_resume::*;
-pub(crate) use zellij_adopt::*;
-
-#[cfg(test)]
-use dashboard_support::{
-    WebhookTriggerRecord, extract_dashboard_token, write_webhook_trigger_records,
-};
-use dashboard_support::{
-    dashboard_gate, dashboard_token_is_valid, load_observed_bot_open_ids_for_app,
-    load_observed_bots_for_chat, mint_dashboard_token, read_webhook_trigger_records,
-    record_observed_bots,
-};
-
-use anyhow::{Context, Result};
-use axum::{
-    Json, Router,
-    body::Bytes,
-    extract::{Path as AxumPath, Query, State},
-    http::{HeaderMap, StatusCode},
-    middleware,
-    response::{IntoResponse, Redirect},
-    routing::{get, get_service, post, put},
-};
-use base64::Engine;
-use beam_core::{
-    AdoptedFrom, AgentAttention, ApiHealth, AttemptResumeRequest, AttentionRequest, BackendKind,
-    BeamPaths, BotConfig, BotSummary, ChatMode, CliUsageLimitState, ColdWorkflowRun, Config,
-    CreateSessionRequest, CustomTrigger, DaemonOverview, DaemonRuntimeState, DaemonToWorker,
-    DisplayMode, EventDraft, EventLog, EventWindowOpts, FinalOutputKind, FinalOutputRequest,
-    InitConfig, PendingResponseCardState, RestartSessionRequest, ResumeSessionRequest,
-    RunChatBinding, RunStatus, ScheduleChatType, ScreenStatus, Session, SessionGroup,
-    SessionInputRequest, SessionLocateInfo, SessionScope, SessionStatus, SessionSummary,
-    TalkEvaluation, TermActionKey, TranscriptChoice, TuiPromptOption, WaitResolution,
-    WorkerToDaemon, WorkflowActor, WorkflowOutputRef, can_operate, evaluate_talk,
-    parse_workflow_definition, read_event_window, read_run_events_pure, read_run_snapshot,
-    resolve_custom_trigger, resolve_trigger_message, scan_cold_workflow_runs,
-};
-use chrono::Utc;
-use connector_store::{
-    ConnectorDefinition, ConnectorLifecycleExtractors, ConnectorLoggingPolicy,
-    ConnectorPromptEnvelope, ConnectorRateLimit, ConnectorTarget, ConnectorVerify,
-    delete_connector, get_connector, list_connectors, upsert_connector,
-};
-use feishu_sdk::{
-    card::CardAction,
-    core as feishu_core,
-    event::{
-        Event, EventDispatcher, EventDispatcherConfig, EventHandler, EventHandlerResult, EventResp,
-    },
-    ws::{StreamClient, StreamConfig},
-};
-use hmac::{Hmac, KeyInit, Mac};
-use reqwest::Client;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -159,12 +154,17 @@ use trigger_log::{
     TriggerLogStats, list_trigger_logs, new_trigger_id as new_trigger_log_id, prune_trigger_logs,
     summarize_trigger_logs,
 };
+pub(crate) use utils::*;
 use uuid::Uuid;
 use webhook_key::{
     create_webhook_secret, delete_webhook_secret, generate_webhook_secret_plaintext,
     get_webhook_secret, list_webhook_secret_refs, set_webhook_secret,
 };
 use webhook_lifecycle::{begin_webhook_lifecycle_firing, resolve_webhook_lifecycle_group};
+pub(crate) use worker_lifecycle::*;
+pub(crate) use workflow_approval_cards::*;
+pub(crate) use workflow_resume::*;
+pub(crate) use zellij_adopt::*;
 
 pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -239,6 +239,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         paths: paths.clone(),
         started_at,
         sessions: Arc::new(Mutex::new(sessions)),
+        session_writer: Arc::new(Mutex::new(())),
         workers: Arc::new(Mutex::new(HashMap::new())),
         worker_health: Arc::new(Mutex::new(HashMap::new())),
         attempt_resumes: Arc::new(Mutex::new(HashMap::new())),
@@ -260,6 +261,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         external_host: std::sync::Arc::new(tokio::sync::RwLock::new(external_host)),
     };
 
+    turn_runtime::recover_turns(&state).await;
     refresh_external_host(&state, true).await?;
     spawn_external_host_watcher(state.clone());
     spawn_api_token_rotator(state.clone());
@@ -311,7 +313,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         );
         let snapshot = sessions.clone();
         drop(sessions);
-        persist_sessions(&state.paths, &snapshot).await?;
+        persist_sessions(&state, &snapshot).await?;
         restore_candidates
     };
     for session in restore_candidates {
@@ -335,63 +337,8 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
             }
         }
     }
-    // Recover pending final output retries from before restart.
-    {
-        let markers = load_final_output_retry_markers(&state.paths);
-        if !markers.is_empty() {
-            let active_sessions: HashSet<String> = {
-                let sessions = state.sessions.lock().await;
-                sessions
-                    .values()
-                    .filter(|s| s.status == SessionStatus::Active)
-                    .map(|s| s.session_id.clone())
-                    .collect()
-            };
-            let mut recovered = 0usize;
-            let mut skipped = 0usize;
-            for marker in &markers {
-                if !active_sessions.contains(&marker.session_id) {
-                    skipped += 1;
-                    continue; // Session was closed during restart
-                }
-                // Check idempotency: resume only if this turn has NOT yet been delivered
-                let should_resume = {
-                    let sessions = state.sessions.lock().await;
-                    sessions
-                        .get(&marker.session_id)
-                        .map(|s| {
-                            marker.turn_id.as_deref().is_none_or(|tid| {
-                                // Resume if last_final_output_turn_id doesn't match this turn
-                                s.last_final_output_turn_id.as_deref() != Some(tid)
-                            })
-                        })
-                        .unwrap_or(false) // session not found → skip
-                };
-                if should_resume {
-                    info!(
-                        "final output retry: resuming delivery for session {} turn {:?} attempt {}",
-                        marker.session_id, marker.turn_id, marker.attempt
-                    );
-                    schedule_final_output_delivery(
-                        state.clone(),
-                        marker.session_id.clone(),
-                        marker.content.clone(),
-                        marker.turn_id.clone(),
-                        marker.kind,
-                        marker.user_text.clone(),
-                        marker.attempt,
-                    );
-                    recovered += 1;
-                } else {
-                    skipped += 1;
-                }
-            }
-            info!(
-                "final output retry: {} markers recovered, {} skipped (closed/duplicate)",
-                recovered, skipped
-            );
-        }
-    }
+    // Import pre-ledger retry markers and resume durable turn publications.
+    recover_final_output_deliveries(&state).await;
 
     let cold_scan_bots: Vec<String> = state.bots.keys().cloned().collect();
     for lark_app_id in &cold_scan_bots {
@@ -431,33 +378,6 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
             serde_json::to_string(&run.def).context("failed to serialize workflow definition")?;
         workflow_runtime_driver::run(&state, &run.run_id, &workflow_json).await;
         Ok(())
-    }
-
-    async fn create_schedule(
-        State(state): State<AppState>,
-        Json(body): Json<Value>,
-    ) -> Json<Value> {
-        let content = body.get("content").and_then(Value::as_str).unwrap_or("");
-        let schedule_id = uuid::Uuid::new_v4().to_string();
-        let task = serde_json::json!({
-            "scheduleId": schedule_id,
-            "content": content,
-            "createdAt": chrono::Utc::now().to_rfc3339(),
-            "status": "active",
-        });
-        let schedules_path = state.paths.schedules_json();
-        let mut schedules: Vec<Value> = tokio::fs::read_to_string(&schedules_path)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        schedules.push(task.clone());
-        let _ = tokio::fs::write(
-            &schedules_path,
-            serde_json::to_string_pretty(&schedules).unwrap_or_default(),
-        )
-        .await;
-        Json(task)
     }
 
     async fn report_session(
@@ -752,6 +672,22 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
             "/api/workflows/runs/{run_id}/resume",
             post(resume_workflow_run),
         )
+        .route(
+            "/api/schedules",
+            get(list_schedules_api).post(create_schedule_api),
+        )
+        .route(
+            "/api/schedules/{id}",
+            get(get_schedule_api)
+                .patch(patch_schedule_api)
+                .delete(delete_schedule_api),
+        )
+        .route("/api/schedules/{id}/run", post(run_schedule_api))
+        .route("/api/schedules/{id}/runs", post(run_schedule_api))
+        .route(
+            "/api/schedules/{id}/runs/{run_id}",
+            get(get_schedule_run_api),
+        )
         .route("/sessions", post(create_session))
         .route("/sessions/{session_id}", get(get_session))
         .route("/sessions/{session_id}/input", post(send_input))
@@ -811,7 +747,6 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         .route("/sessions", get(list_sessions))
         .route("/api/auth", get(auth))
         .route("/dashboard/login", get(dashboard_login))
-        .route("/api/schedules", post(create_schedule))
         .route("/webhook/{workflow_id}", post(handle_webhook_trigger))
         .route(
             "/sessions/{session_id}/history",
@@ -916,68 +851,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
 
     worker_health::spawn_worker_health_watchdog(state.clone());
 
-    // Schedule loop: periodically check schedules and trigger due tasks.
-    let schedule_paths = paths.clone();
-    let schedule_state = state.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            let tasks = match beam_core::list_tasks(&schedule_paths) {
-                Ok(tasks) => tasks,
-                Err(_) => continue,
-            };
-            let now = chrono::Utc::now();
-            for task in &tasks {
-                if !task.enabled {
-                    continue;
-                }
-                let Some(next_run_at_str) = task.next_run_at.as_deref() else {
-                    continue;
-                };
-                let Ok(next_run_at) = chrono::DateTime::parse_from_rfc3339(next_run_at_str) else {
-                    continue;
-                };
-                let next_run_at = next_run_at.with_timezone(&chrono::Utc);
-                if next_run_at > now {
-                    continue;
-                }
-                // Task is due: execute it.
-                info!("schedule: triggering task {} ({})", task.id, task.name);
-                let state = schedule_state.clone();
-                let task_id = task.id.clone();
-                let task_prompt = task.prompt.clone();
-                let task_working_dir = task.working_dir.clone();
-                let task_chat_id = task.chat_id.clone();
-                let task_lark_app_id = task.lark_app_id.clone();
-                let task_root_message_id = task.root_message_id.clone();
-                let task_scope = task.scope.clone();
-                let task_chat_type = task.chat_type.clone();
-                let task_name = task.name.clone();
-                let paths = schedule_paths.clone();
-                tokio::spawn(async move {
-                    let result = execute_schedule_task(
-                        &state,
-                        &task_id,
-                        &task_prompt,
-                        &task_working_dir,
-                        &task_chat_id,
-                        task_lark_app_id.as_deref(),
-                        task_root_message_id.as_deref(),
-                        task_scope.as_deref(),
-                        task_chat_type.as_ref(),
-                        &task_name,
-                    )
-                    .await;
-                    let success = result.is_ok();
-                    let error = result.as_ref().err().map(|e| e.to_string());
-                    let _ = beam_core::mark_run(&paths, &task_id, success, error.as_deref(), None);
-                    if let Err(err) = result {
-                        warn!("schedule task {} failed: {}", task_id, err);
-                    }
-                });
-            }
-        }
-    });
+    spawn_schedule_loop(state.clone());
 
     let app = Router::new()
         .merge(protected_dashboard)

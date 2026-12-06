@@ -49,6 +49,8 @@ Same-named commands are not proof of parity; behavior must be tested on the actu
 
 Workflow parity includes DAG execution, human gates, ask hooks, activity terminalization, event-log persistence, recovery after daemon/worker crash, and side-effect idempotency.
 
+Schedule ingress is canonical through the daemon HTTP API. `schedules.json` only accepts a canonical map; an array or corrupt JSON is a clear storage error rather than being archived or migrated. Claimed runs and terminal settlement are implemented, and recurring five-field Cron advances on UTC occurrences without disabling itself; missed occurrences skip forward after a restart.
+
 ## Known Drift Policy
 
 When Rust intentionally differs from TypeScript, record the decision in the parity plan or backlog. Do not silently let Rust-only behavior become the baseline. For bug fixes, state whether the change is restoring parity or intentionally changing the product behavior.

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
-use anyhow::Result;
 use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,6 +10,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::BeamPaths;
+use crate::persist::atomic_write_json;
+use crate::schedule_run_store::{RunDeliveryState, RunExecutionState, SettlementState};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +100,19 @@ pub struct ScheduledTask {
     pub repeat: Option<ScheduleRepeat>,
     #[serde(default)]
     pub deliver: ScheduleDeliver,
+    /// Display projection of the currently claimed run, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
+    /// Display projection of the last terminal run; never the source of truth
+    /// for ownership or repeat accounting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_execution: Option<RunExecutionState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_delivery: Option<RunDeliveryState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_settlement: Option<SettlementState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,11 +146,26 @@ pub struct CreateTaskInput {
     pub repeat: Option<ScheduleRepeat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver: Option<ScheduleDeliver>,
+    /// New canonical tasks default to enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleTaskUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parsed: Option<ParsedSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +184,8 @@ pub struct ScheduleTaskUpdate {
     pub root_message_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_type: Option<Option<ScheduleChatType>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver: Option<ScheduleDeliver>,
 }
 
 #[derive(Debug, Error)]
@@ -166,6 +198,12 @@ pub enum ScheduleStoreError {
         existing_input_hash: String,
         incoming_input_hash: String,
     },
+    #[error("CorruptScheduleStore: {path}: {message}")]
+    Corrupt { path: String, message: String },
+    #[error("InvalidScheduleInput: {0}")]
+    InvalidInput(String),
+    #[error("ScheduleStoreWrite: {0}")]
+    Write(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -176,13 +214,18 @@ pub fn create_task(
     paths: &BeamPaths,
     input: CreateTaskInput,
 ) -> Result<ScheduledTask, ScheduleStoreError> {
-    let mut tasks = load_tasks(paths)?;
+    let _guard = lock_store();
+    validate_create_task_input(&input)?;
+    let next_run_at =
+        resolve_initial_next_run_at(&input.parsed, input.next_run_at.clone(), chrono::Utc::now())?;
+    let mut tasks = load_canonical_tasks(paths)?;
     if let Some(id) = &input.id
         && let Some(existing) = tasks.get(id)
     {
         let existing_hash = compute_input_hash(&canonical_schedule_input(existing))?;
         let incoming_hash = compute_input_hash(&canonical_schedule_input_input(&input))?;
         if existing_hash == incoming_hash {
+            crate::schedule_run_store::ensure_control_locked(paths, existing)?;
             return Ok(existing.clone());
         }
         return Err(ScheduleStoreError::IdempotencyConflict {
@@ -200,7 +243,7 @@ pub fn create_task(
             .take(8)
             .collect()
     });
-    let task = ScheduledTask {
+    let mut task = ScheduledTask {
         id: id.clone(),
         name: input.name,
         schedule: input.schedule,
@@ -215,30 +258,46 @@ pub fn create_task(
         creator_chat_id: input.creator_chat_id,
         creator_root_message_id: input.creator_root_message_id,
         creator_lark_app_id: input.creator_lark_app_id,
-        enabled: true,
+        enabled: input.enabled.unwrap_or(true),
         created_at: UtcNow::now(),
         last_run_at: None,
-        next_run_at: input.next_run_at,
+        next_run_at,
         last_status: None,
         last_error: None,
         last_delivery_error: None,
         repeat: input.repeat,
         deliver: input.deliver.unwrap_or_default(),
+        active_run_id: None,
+        last_run_id: None,
+        last_execution: None,
+        last_delivery: None,
+        last_settlement: None,
     };
+    if matches!(task.parsed.kind, ParsedScheduleKind::Cron) {
+        task.parsed.display = crate::schedule_cron::display_with_utc(&task.parsed.display);
+    }
     tasks.insert(id, task.clone());
+    crate::schedule_run_store::create_control_locked(paths, &task)?;
     save_tasks(paths, &tasks)?;
     Ok(task)
 }
 
 pub fn get_task(paths: &BeamPaths, id: &str) -> Result<Option<ScheduledTask>, ScheduleStoreError> {
-    let tasks = load_tasks(paths)?;
+    let _guard = lock_store();
+    crate::schedule_run_store::reconcile_control_and_map_locked(paths)?;
+    let tasks = load_canonical_tasks(paths)?;
     Ok(tasks.get(id).cloned())
 }
 
 pub fn remove_task(paths: &BeamPaths, id: &str) -> Result<bool, ScheduleStoreError> {
-    let mut tasks = load_tasks(paths)?;
+    let _guard = lock_store();
+    let mut tasks = load_canonical_tasks(paths)?;
+    let existing = tasks.get(id).cloned();
     let existed = tasks.remove(id).is_some();
     if existed {
+        if let Some(task) = existing {
+            crate::schedule_run_store::delete_control_locked(paths, &task)?;
+        }
         save_tasks(paths, &tasks)?;
     }
     Ok(existed)
@@ -248,9 +307,36 @@ pub fn update_task(
     paths: &BeamPaths,
     id: &str,
     updates: ScheduleTaskUpdate,
-) -> Result<(), ScheduleStoreError> {
-    let mut tasks = load_tasks(paths)?;
-    if let Some(task) = tasks.get_mut(id) {
+) -> Result<Option<ScheduledTask>, ScheduleStoreError> {
+    let _guard = lock_store();
+    if updates.schedule.is_some() != updates.parsed.is_some() {
+        return Err(ScheduleStoreError::InvalidInput(
+            "schedule and parsed must be updated together".to_string(),
+        ));
+    }
+    let mut tasks = load_canonical_tasks(paths)?;
+    let Some(task) = tasks.get_mut(id) else {
+        return Ok(None);
+    };
+    {
+        if let Some(name) = updates.name {
+            task.name = name;
+        }
+        if let Some(schedule) = updates.schedule {
+            task.schedule = schedule;
+        }
+        if let Some(parsed) = updates.parsed {
+            task.parsed = parsed;
+        }
+        if let Some(prompt) = updates.prompt {
+            task.prompt = prompt;
+        }
+        if let Some(working_dir) = updates.working_dir {
+            task.working_dir = working_dir;
+        }
+        if let Some(chat_id) = updates.chat_id {
+            task.chat_id = chat_id;
+        }
         if let Some(enabled) = updates.enabled {
             task.enabled = enabled;
         }
@@ -278,76 +364,24 @@ pub fn update_task(
         if let Some(chat_type) = updates.chat_type {
             task.chat_type = chat_type;
         }
-        save_tasks(paths, &tasks)?;
-    }
-    Ok(())
-}
-
-pub fn mark_run(
-    paths: &BeamPaths,
-    id: &str,
-    success: bool,
-    error: Option<&str>,
-    delivery_error: Option<&str>,
-) -> Result<(), ScheduleStoreError> {
-    let mut tasks = load_tasks(paths)?;
-    let Some(task) = tasks.get_mut(id) else {
-        return Ok(());
-    };
-
-    task.last_run_at = Some(UtcNow::now());
-    task.last_status = Some(if success {
-        "ok".to_string()
-    } else {
-        "error".to_string()
-    });
-    task.last_error = if success {
-        None
-    } else {
-        error.map(|s| s.to_string())
-    };
-    task.last_delivery_error = delivery_error.map(|s| s.to_string());
-
-    if let Some(repeat) = task.repeat.as_mut() {
-        repeat.completed = repeat.completed.saturating_add(1);
-        if matches!(repeat.times, Some(times) if times > 0 && repeat.completed >= times) {
-            tasks.remove(id);
-            save_tasks(paths, &tasks)?;
-            return Ok(());
+        if let Some(deliver) = updates.deliver {
+            task.deliver = deliver;
         }
     }
-
-    // Compute next_run_at based on schedule kind.
-    let now = chrono::Utc::now();
-    match task.parsed.kind {
-        ParsedScheduleKind::Once => {
-            task.enabled = false;
-            task.next_run_at = None;
-        }
-        ParsedScheduleKind::Interval => {
-            if let Some(minutes) = task.parsed.minutes {
-                let next = now + chrono::Duration::minutes(minutes as i64);
-                task.next_run_at = Some(next.to_rfc3339_opts(SecondsFormat::Millis, true));
-            }
-        }
-        ParsedScheduleKind::Cron => {
-            // Cron next-run computation requires a cron library.
-            // For now, mark as unsupported to prevent repeated triggering.
-            task.enabled = false;
-            task.next_run_at = None;
-            task.last_error = Some(
-                "cron schedule auto-advance not supported; re-create the schedule to re-enable"
-                    .to_string(),
-            );
-        }
+    if matches!(task.parsed.kind, ParsedScheduleKind::Cron) {
+        task.parsed.display = crate::schedule_cron::display_with_utc(&task.parsed.display);
     }
-
+    validate_scheduled_task(task)?;
+    let updated = task.clone();
+    crate::schedule_run_store::update_control_locked(paths, &updated)?;
     save_tasks(paths, &tasks)?;
-    Ok(())
+    Ok(Some(updated))
 }
 
 pub fn list_tasks(paths: &BeamPaths) -> Result<Vec<ScheduledTask>, ScheduleStoreError> {
-    let tasks = load_tasks(paths)?;
+    let _guard = lock_store();
+    crate::schedule_run_store::reconcile_control_and_map_locked(paths)?;
+    let tasks = load_canonical_tasks(paths)?;
     Ok(tasks.values().cloned().collect())
 }
 
@@ -364,17 +398,24 @@ pub fn append_output_log(
     Ok(path)
 }
 
-fn load_tasks(paths: &BeamPaths) -> Result<BTreeMap<String, ScheduledTask>, ScheduleStoreError> {
+fn load_canonical_tasks(
+    paths: &BeamPaths,
+) -> Result<BTreeMap<String, ScheduledTask>, ScheduleStoreError> {
     let path = paths.schedules_json();
-    if !path.exists() {
+    let Some(raw) = read_optional(&path)? else {
         return Ok(BTreeMap::new());
-    }
-    let raw = fs::read_to_string(&path)?;
+    };
     if raw.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let tasks = serde_json::from_str(&raw)?;
-    Ok(tasks)
+    let value = parse_json(&path, &raw)?;
+    match value {
+        serde_json::Value::Array(_) => {
+            Err(corrupt_store(&path, "top-level JSON must be an object map"))
+        }
+        serde_json::Value::Object(_) => parse_canonical_map(&path, value),
+        _ => Err(corrupt_store(&path, "top-level JSON must be an object map")),
+    }
 }
 
 fn save_tasks(
@@ -382,13 +423,136 @@ fn save_tasks(
     tasks: &BTreeMap<String, ScheduledTask>,
 ) -> Result<(), ScheduleStoreError> {
     let path = paths.schedules_json();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    atomic_write_json(&path, tasks).map_err(|err| ScheduleStoreError::Write(err.to_string()))
+}
+
+fn lock_store() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Shared write lock for the canonical map, control records and run records.
+/// Callers that need a multi-file transaction must hold this for the whole
+/// sequence.
+pub(crate) fn lock_schedule_store() -> std::sync::MutexGuard<'static, ()> {
+    lock_store()
+}
+
+pub(crate) fn load_tasks_locked(
+    paths: &BeamPaths,
+) -> Result<BTreeMap<String, ScheduledTask>, ScheduleStoreError> {
+    load_canonical_tasks(paths)
+}
+
+pub(crate) fn save_tasks_locked(
+    paths: &BeamPaths,
+    tasks: &BTreeMap<String, ScheduledTask>,
+) -> Result<(), ScheduleStoreError> {
+    save_tasks(paths, tasks)
+}
+
+fn read_optional(path: &std::path::Path) -> Result<Option<String>, ScheduleStoreError> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(tasks)?)?;
-    fs::rename(&tmp, &path)?;
+}
+
+fn parse_json(path: &std::path::Path, raw: &str) -> Result<serde_json::Value, ScheduleStoreError> {
+    serde_json::from_str(raw).map_err(|err| corrupt_store(path, err.to_string()))
+}
+
+fn parse_canonical_map(
+    path: &std::path::Path,
+    value: serde_json::Value,
+) -> Result<BTreeMap<String, ScheduledTask>, ScheduleStoreError> {
+    serde_json::from_value(value).map_err(|err| corrupt_store(path, err.to_string()))
+}
+
+fn corrupt_store(path: &std::path::Path, message: impl Into<String>) -> ScheduleStoreError {
+    ScheduleStoreError::Corrupt {
+        path: path.display().to_string(),
+        message: message.into(),
+    }
+}
+
+pub fn validate_create_task_input(input: &CreateTaskInput) -> Result<(), ScheduleStoreError> {
+    validate_schedule_fields(
+        &input.name,
+        &input.schedule,
+        &input.parsed,
+        &input.prompt,
+        &input.working_dir,
+        &input.chat_id,
+    )
+}
+
+fn validate_scheduled_task(task: &ScheduledTask) -> Result<(), ScheduleStoreError> {
+    validate_schedule_fields(
+        &task.name,
+        &task.schedule,
+        &task.parsed,
+        &task.prompt,
+        &task.working_dir,
+        &task.chat_id,
+    )
+}
+
+fn validate_schedule_fields(
+    name: &str,
+    schedule: &str,
+    parsed: &ParsedSchedule,
+    prompt: &str,
+    working_dir: &str,
+    chat_id: &str,
+) -> Result<(), ScheduleStoreError> {
+    let required = [
+        ("name", name),
+        ("schedule", schedule),
+        ("prompt", prompt),
+        ("workingDir", working_dir),
+        ("chatId", chat_id),
+        ("parsed.display", parsed.display.as_str()),
+    ];
+    for (field, value) in required {
+        if value.trim().is_empty() {
+            return Err(ScheduleStoreError::InvalidInput(format!(
+                "{field} must not be empty"
+            )));
+        }
+    }
+    if matches!(parsed.kind, ParsedScheduleKind::Cron) {
+        let expr = parsed.expr.as_deref().unwrap_or_default();
+        if expr.trim().is_empty() {
+            return Err(ScheduleStoreError::InvalidInput(
+                "parsed.expr must not be empty for cron schedules".to_string(),
+            ));
+        }
+        crate::schedule_cron::validate_five_field_cron(expr)
+            .map_err(ScheduleStoreError::InvalidInput)?;
+    }
     Ok(())
+}
+
+/// Fill in a Cron task's first occurrence when the caller did not supply one.
+/// Cron expressions always run on UTC calendar occurrences.
+fn resolve_initial_next_run_at(
+    parsed: &ParsedSchedule,
+    provided: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>, ScheduleStoreError> {
+    if !matches!(parsed.kind, ParsedScheduleKind::Cron) || provided.is_some() {
+        return Ok(provided);
+    }
+    let expr = parsed.expr.as_deref().ok_or_else(|| {
+        ScheduleStoreError::InvalidInput("cron schedule is missing parsed.expr".to_string())
+    })?;
+    crate::schedule_cron::next_utc_occurrence_rfc3339(expr, now)
+        .map(Some)
+        .map_err(ScheduleStoreError::InvalidInput)
 }
 
 fn canonical_schedule_input(task: &ScheduledTask) -> serde_json::Value {
@@ -411,7 +575,8 @@ fn canonical_schedule_input(task: &ScheduledTask) -> serde_json::Value {
         "deliver": match task.deliver {
             ScheduleDeliver::Origin => "origin",
             ScheduleDeliver::Local => "local",
-        }
+        },
+        "enabled": task.enabled,
     })
 }
 
@@ -435,7 +600,8 @@ fn canonical_schedule_input_input(input: &CreateTaskInput) -> serde_json::Value 
         "deliver": match input.deliver.clone().unwrap_or_default() {
             ScheduleDeliver::Origin => "origin",
             ScheduleDeliver::Local => "local",
-        }
+        },
+        "enabled": input.enabled.unwrap_or(true),
     })
 }
 
@@ -512,219 +678,5 @@ fn default_true() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_paths(label: &str) -> BeamPaths {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        BeamPaths::from_root(std::env::temp_dir().join(format!(
-            "beam-schedule-store-{label}-{nanos}-{}",
-            std::process::id()
-        )))
-    }
-
-    fn parsed_cron() -> ParsedSchedule {
-        ParsedSchedule {
-            kind: ParsedScheduleKind::Cron,
-            run_at: None,
-            minutes: None,
-            expr: Some("0 9 * * *".to_string()),
-            display: "0 9 * * *".to_string(),
-        }
-    }
-
-    #[test]
-    fn create_task_returns_existing_when_canonical_input_matches() {
-        let paths = temp_paths("identical");
-        let input = CreateTaskInput {
-            id: Some("wf_task".to_string()),
-            name: "schedule-demo daily 9am".to_string(),
-            schedule: "0 9 * * *".to_string(),
-            parsed: parsed_cron(),
-            prompt: "Schedule demo: run workflow self-check.".to_string(),
-            working_dir: "/tmp/beam-schedule-demo".to_string(),
-            chat_id: "oc_workflow_demo".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: None,
-            repeat: None,
-            deliver: None,
-        };
-        let created = create_task(&paths, input.clone()).expect("create");
-        let returned = create_task(&paths, input).expect("create existing");
-        assert_eq!(created.id, "wf_task");
-        assert_eq!(returned.id, "wf_task");
-        assert_eq!(list_tasks(&paths).expect("list").len(), 1);
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-
-    #[test]
-    fn create_task_conflicts_when_canonical_input_differs() {
-        let paths = temp_paths("conflict");
-        let input = CreateTaskInput {
-            id: Some("wf_task".to_string()),
-            name: "schedule-demo daily 9am".to_string(),
-            schedule: "0 9 * * *".to_string(),
-            parsed: parsed_cron(),
-            prompt: "Schedule demo: run workflow self-check.".to_string(),
-            working_dir: "/tmp/beam-schedule-demo".to_string(),
-            chat_id: "oc_workflow_demo".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: None,
-            repeat: None,
-            deliver: None,
-        };
-        let _ = create_task(&paths, input).expect("create");
-        let changed = CreateTaskInput {
-            id: Some("wf_task".to_string()),
-            name: "schedule-demo daily 9am".to_string(),
-            schedule: "0 9 * * *".to_string(),
-            parsed: parsed_cron(),
-            prompt: "changed prompt".to_string(),
-            working_dir: "/tmp/beam-schedule-demo".to_string(),
-            chat_id: "oc_workflow_demo".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: None,
-            repeat: None,
-            deliver: None,
-        };
-        let err = create_task(&paths, changed).expect_err("conflict");
-        assert!(matches!(
-            err,
-            ScheduleStoreError::IdempotencyConflict { .. }
-        ));
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-
-    #[test]
-    fn mark_run_removes_finite_repeat_after_completion() {
-        let paths = temp_paths("mark");
-        let input = CreateTaskInput {
-            id: Some("wf_task".to_string()),
-            name: "schedule-demo daily 9am".to_string(),
-            schedule: "0 9 * * *".to_string(),
-            parsed: parsed_cron(),
-            prompt: "Schedule demo: run workflow self-check.".to_string(),
-            working_dir: "/tmp/beam-schedule-demo".to_string(),
-            chat_id: "oc_workflow_demo".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: None,
-            repeat: Some(ScheduleRepeat {
-                times: Some(1),
-                completed: 0,
-            }),
-            deliver: None,
-        };
-        let _ = create_task(&paths, input).expect("create");
-        mark_run(&paths, "wf_task", true, None, None).expect("mark run");
-        assert!(get_task(&paths, "wf_task").expect("get").is_none());
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-
-    #[test]
-    fn mark_run_interval_advances_next_run_at() {
-        let paths = temp_paths("interval-advance");
-        let input = CreateTaskInput {
-            id: Some("int_task".to_string()),
-            name: "every 10 min".to_string(),
-            schedule: "every 10 min".to_string(),
-            parsed: ParsedSchedule {
-                kind: ParsedScheduleKind::Interval,
-                run_at: None,
-                minutes: Some(10),
-                expr: None,
-                display: "every 10 min".to_string(),
-            },
-            prompt: "interval test".to_string(),
-            working_dir: "/tmp".to_string(),
-            chat_id: "oc_test".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: Some("2026-01-01T00:00:00.000Z".to_string()),
-            repeat: None,
-            deliver: None,
-        };
-        let _ = create_task(&paths, input).expect("create");
-        mark_run(&paths, "int_task", true, None, None).expect("mark");
-        let task = get_task(&paths, "int_task")
-            .expect("get")
-            .expect("task exists");
-        assert!(task.enabled, "interval should stay enabled");
-        assert!(task.next_run_at.is_some(), "should have next_run_at");
-        // next_run_at should be in the future (> now)
-        let next = task.next_run_at.unwrap();
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        assert!(next > now, "next_run_at={} should be > now={}", next, now);
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-
-    #[test]
-    fn mark_run_once_disables() {
-        let paths = temp_paths("once-disable");
-        let input = CreateTaskInput {
-            id: Some("once_task".to_string()),
-            name: "run once".to_string(),
-            schedule: "once".to_string(),
-            parsed: ParsedSchedule {
-                kind: ParsedScheduleKind::Once,
-                run_at: None,
-                minutes: None,
-                expr: None,
-                display: "run once".to_string(),
-            },
-            prompt: "once test".to_string(),
-            working_dir: "/tmp".to_string(),
-            chat_id: "oc_test".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: Some("2026-01-01T00:00:00.000Z".to_string()),
-            repeat: None,
-            deliver: None,
-        };
-        let _ = create_task(&paths, input).expect("create");
-        mark_run(&paths, "once_task", true, None, None).expect("mark");
-        let task = get_task(&paths, "once_task")
-            .expect("get")
-            .expect("task exists");
-        assert!(!task.enabled, "once should be disabled after run");
-        assert!(task.next_run_at.is_none(), "once should clear next_run_at");
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-}
+#[path = "schedule_store_tests.rs"]
+mod tests;
