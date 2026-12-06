@@ -134,6 +134,11 @@ pub fn import_legacy_task(
     task_input.id = Some(input.legacy_id.clone());
     task_input.enabled = Some(false);
     validate_create_task_input(&task_input)?;
+    task_input.next_run_at = resolve_initial_next_run_at(
+        &task_input.parsed,
+        task_input.next_run_at.take(),
+        chrono::Utc::now(),
+    )?;
 
     if let Some(raw) = legacy_raw {
         match read_optional(&archive_path)? {
@@ -167,7 +172,7 @@ pub fn import_legacy_task(
     }
 
     let id = input.legacy_id.clone();
-    let task = ScheduledTask {
+    let mut task = ScheduledTask {
         id: id.clone(),
         name: task_input.name,
         schedule: task_input.schedule,
@@ -197,6 +202,9 @@ pub fn import_legacy_task(
         last_delivery: None,
         last_settlement: None,
     };
+    if matches!(task.parsed.kind, ParsedScheduleKind::Cron) {
+        task.parsed.display = crate::schedule_cron::display_with_utc(&task.parsed.display);
+    }
     tasks.insert(id, task.clone());
     crate::schedule_run_store::create_control_locked(paths, &task)?;
     save_tasks(paths, &tasks)?;

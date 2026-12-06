@@ -217,3 +217,77 @@ fn mark_run_once_disables() {
     assert!(task.next_run_at.is_none(), "once should clear next_run_at");
     let _ = std::fs::remove_dir_all(paths.root());
 }
+
+fn cron_input(id: &str, expr: &str, next_run_at: Option<String>) -> CreateTaskInput {
+    CreateTaskInput {
+        id: Some(id.to_string()),
+        name: "cron task".to_string(),
+        schedule: expr.to_string(),
+        parsed: ParsedSchedule {
+            kind: ParsedScheduleKind::Cron,
+            run_at: None,
+            minutes: None,
+            expr: Some(expr.to_string()),
+            display: format!("{expr} (UTC)"),
+        },
+        prompt: "cron test".to_string(),
+        working_dir: "/tmp".to_string(),
+        chat_id: "local".to_string(),
+        root_message_id: None,
+        scope: Some("chat".to_string()),
+        chat_type: None,
+        lark_app_id: None,
+        creator_chat_id: None,
+        creator_root_message_id: None,
+        creator_lark_app_id: None,
+        next_run_at,
+        repeat: None,
+        deliver: None,
+        enabled: None,
+    }
+}
+
+#[test]
+fn create_cron_computes_first_utc_occurrence() {
+    let paths = temp_paths("cron-create");
+    let before = chrono::Utc::now();
+    let task = create_task(&paths, cron_input("cron_task", "0 0 1 1 *", None)).expect("create");
+    let expected =
+        crate::schedule_cron::next_utc_occurrence_rfc3339("0 0 1 1 *", before).expect("next");
+    assert_eq!(task.next_run_at.as_deref(), Some(expected.as_str()));
+    assert!(task.enabled);
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[test]
+fn create_rejects_six_field_cron() {
+    let paths = temp_paths("cron-invalid");
+    let err = create_task(&paths, cron_input("cron_task", "0 0 9 * * *", None))
+        .expect_err("six-field cron is not accepted");
+    assert!(matches!(err, ScheduleStoreError::InvalidInput(_)));
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[test]
+fn mark_run_cron_advances_without_disabling() {
+    let paths = temp_paths("cron-mark");
+    let input = cron_input(
+        "cron_task",
+        "0 9 * * *",
+        Some("2020-01-01T09:00:00.000Z".to_string()),
+    );
+    let _ = create_task(&paths, input).expect("create");
+    let before = chrono::Utc::now();
+    mark_run(&paths, "cron_task", true, None, None).expect("mark run");
+    let task = get_task(&paths, "cron_task")
+        .expect("get")
+        .expect("task exists");
+    assert!(task.enabled, "cron must stay enabled after a run");
+    let next = task.next_run_at.expect("cron keeps a next occurrence");
+    let next = chrono::DateTime::parse_from_rfc3339(&next)
+        .expect("next is rfc3339")
+        .with_timezone(&chrono::Utc);
+    assert!(next > before, "next={next} must be after {before}");
+    assert_eq!(task.last_error, None);
+    let _ = std::fs::remove_dir_all(paths.root());
+}

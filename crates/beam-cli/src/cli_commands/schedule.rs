@@ -45,11 +45,20 @@ fn print_task(task: &Value) {
         .get("enabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let display = task
+    let raw_display = task
         .get("parsed")
         .and_then(|parsed| parsed.get("display"))
         .and_then(Value::as_str)
         .unwrap_or("-");
+    let is_cron = task
+        .pointer("/parsed/kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("cron"));
+    let display = if is_cron && !raw_display.to_ascii_uppercase().contains("UTC") {
+        format!("{raw_display} (UTC)")
+    } else {
+        raw_display.to_string()
+    };
     let prompt = task.get("prompt").and_then(Value::as_str).unwrap_or("-");
     println!(
         "[{}] {} | {} | {}",
@@ -58,6 +67,9 @@ fn print_task(task: &Value) {
         display,
         prompt
     );
+    if let Some(next) = task.get("nextRunAt").and_then(Value::as_str) {
+        println!("    next: {next} (UTC)");
+    }
     if let Some(run_id) = task.get("lastRunId").and_then(Value::as_str) {
         let execution = task
             .pointer("/lastExecution/state")

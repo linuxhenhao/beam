@@ -10,6 +10,7 @@ pub mod logging;
 pub mod paths;
 pub mod permissions;
 pub mod persist;
+pub mod schedule_cron;
 pub mod schedule_parser;
 pub mod schedule_run_store;
 pub mod schedule_store;

@@ -272,6 +272,8 @@ pub fn create_task(
 ) -> Result<ScheduledTask, ScheduleStoreError> {
     let _guard = lock_store();
     validate_create_task_input(&input)?;
+    let next_run_at =
+        resolve_initial_next_run_at(&input.parsed, input.next_run_at.clone(), chrono::Utc::now())?;
     let mut tasks = load_canonical_tasks(paths)?;
     if let Some(id) = &input.id
         && let Some(existing) = tasks.get(id)
@@ -297,7 +299,7 @@ pub fn create_task(
             .take(8)
             .collect()
     });
-    let task = ScheduledTask {
+    let mut task = ScheduledTask {
         id: id.clone(),
         name: input.name,
         schedule: input.schedule,
@@ -315,7 +317,7 @@ pub fn create_task(
         enabled: input.enabled.unwrap_or(true),
         created_at: UtcNow::now(),
         last_run_at: None,
-        next_run_at: input.next_run_at,
+        next_run_at,
         last_status: None,
         last_error: None,
         last_delivery_error: None,
@@ -327,6 +329,9 @@ pub fn create_task(
         last_delivery: None,
         last_settlement: None,
     };
+    if matches!(task.parsed.kind, ParsedScheduleKind::Cron) {
+        task.parsed.display = crate::schedule_cron::display_with_utc(&task.parsed.display);
+    }
     tasks.insert(id, task.clone());
     crate::schedule_run_store::create_control_locked(paths, &task)?;
     save_tasks(paths, &tasks)?;
@@ -419,6 +424,9 @@ pub fn update_task(
             task.deliver = deliver;
         }
     }
+    if matches!(task.parsed.kind, ParsedScheduleKind::Cron) {
+        task.parsed.display = crate::schedule_cron::display_with_utc(&task.parsed.display);
+    }
     validate_scheduled_task(task)?;
     let updated = task.clone();
     crate::schedule_run_store::update_control_locked(paths, &updated)?;
@@ -476,16 +484,15 @@ pub fn mark_run(
                 task.next_run_at = Some(next.to_rfc3339_opts(SecondsFormat::Millis, true));
             }
         }
-        ParsedScheduleKind::Cron => {
-            // Cron next-run computation requires a cron library.
-            // For now, mark as unsupported to prevent repeated triggering.
-            task.enabled = false;
-            task.next_run_at = None;
-            task.last_error = Some(
-                "cron schedule auto-advance not supported; re-create the schedule to re-enable"
-                    .to_string(),
-            );
-        }
+        ParsedScheduleKind::Cron => match task.parsed.expr.as_deref() {
+            Some(expr) => match crate::schedule_cron::next_utc_occurrence_rfc3339(expr, now) {
+                Ok(next) => task.next_run_at = Some(next),
+                Err(err) => task.last_error = Some(err),
+            },
+            None => {
+                task.last_error = Some("cron schedule is missing parsed.expr".to_string());
+            }
+        },
     }
 
     if let Some(task) = tasks.get(id).cloned() {
@@ -713,7 +720,35 @@ fn validate_schedule_fields(
             )));
         }
     }
+    if matches!(parsed.kind, ParsedScheduleKind::Cron) {
+        let expr = parsed.expr.as_deref().unwrap_or_default();
+        if expr.trim().is_empty() {
+            return Err(ScheduleStoreError::InvalidInput(
+                "parsed.expr must not be empty for cron schedules".to_string(),
+            ));
+        }
+        crate::schedule_cron::validate_five_field_cron(expr)
+            .map_err(ScheduleStoreError::InvalidInput)?;
+    }
     Ok(())
+}
+
+/// Fill in a Cron task's first occurrence when the caller did not supply one.
+/// Cron expressions always run on UTC calendar occurrences.
+fn resolve_initial_next_run_at(
+    parsed: &ParsedSchedule,
+    provided: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>, ScheduleStoreError> {
+    if !matches!(parsed.kind, ParsedScheduleKind::Cron) || provided.is_some() {
+        return Ok(provided);
+    }
+    let expr = parsed.expr.as_deref().ok_or_else(|| {
+        ScheduleStoreError::InvalidInput("cron schedule is missing parsed.expr".to_string())
+    })?;
+    crate::schedule_cron::next_utc_occurrence_rfc3339(expr, now)
+        .map(Some)
+        .map_err(ScheduleStoreError::InvalidInput)
 }
 
 fn canonical_schedule_input(task: &ScheduledTask) -> serde_json::Value {

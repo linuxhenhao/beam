@@ -785,8 +785,13 @@ fn advance_past_settled_locked(
             }
         }
         ParsedScheduleKind::Cron => {
-            control.task.enabled = false;
-            control.task.next_run_at = None;
+            let expr = control.task.parsed.expr.as_deref().ok_or_else(|| {
+                ScheduleStoreError::InvalidInput("cron schedule is missing parsed.expr".to_string())
+            })?;
+            control.task.next_run_at = Some(
+                crate::schedule_cron::next_utc_occurrence_rfc3339(expr, now)
+                    .map_err(ScheduleStoreError::InvalidInput)?,
+            );
         }
     }
     control.updated_at = now_rfc3339();

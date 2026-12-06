@@ -11,6 +11,18 @@ pub fn settle_run_if_current(
     claim_revision: u64,
     result: RunSettlement,
 ) -> Result<SettlementOutcome, ScheduleStoreError> {
+    settle_run_if_current_at(paths, run_id, claim_revision, result, Utc::now())
+}
+
+/// Settlement with an explicit terminal timestamp. The public entrypoint uses
+/// the wall clock; tests inject a timestamp to verify Cron advancement.
+pub(crate) fn settle_run_if_current_at(
+    paths: &BeamPaths,
+    run_id: &str,
+    claim_revision: u64,
+    result: RunSettlement,
+    now: DateTime<Utc>,
+) -> Result<SettlementOutcome, ScheduleStoreError> {
     let _guard = lock_schedule_store();
     let Some(mut run) = get_run(paths, run_id)? else {
         return Ok(SettlementOutcome::MissingRun);
@@ -28,7 +40,7 @@ pub fn settle_run_if_current(
     run.output_path = result.output_path;
     run.output_digest = result.output_digest;
     run.terminal_reason = result.terminal_reason;
-    run.updated_at = Utc::now();
+    run.updated_at = now;
 
     let retained_reason = if !run.execution.is_terminal() {
         Some("execution did not reach a terminal state".to_string())
@@ -130,7 +142,7 @@ pub fn settle_run_if_current(
     save_control_locked(paths, &control)?;
 
     run.settlement = SettlementState::Settled;
-    run.updated_at = Utc::now();
+    run.updated_at = now;
     save_run_locked(paths, &run)?;
 
     let mut projection_error = None;
@@ -170,16 +182,17 @@ fn apply_business_projection(task: &mut ScheduledTask, run: &ScheduleRun) {
                 );
             }
         }
-        ParsedScheduleKind::Cron => {
-            // PR8 owns Cron advancement. Keep the existing explicit
-            // unsupported semantics instead of repeatedly firing.
-            task.enabled = false;
-            task.next_run_at = None;
-            task.last_error = Some(
-                "cron schedule auto-advance not supported; re-create the schedule to re-enable"
-                    .to_string(),
-            );
-        }
+        ParsedScheduleKind::Cron => match task.parsed.expr.as_deref() {
+            Some(expr) => {
+                match crate::schedule_cron::next_utc_occurrence_rfc3339(expr, run.updated_at) {
+                    Ok(next) => task.next_run_at = Some(next),
+                    Err(err) => task.last_error = Some(err),
+                }
+            }
+            None => {
+                task.last_error = Some("cron schedule is missing parsed.expr".to_string());
+            }
+        },
     }
 }
 

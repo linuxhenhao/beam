@@ -130,6 +130,10 @@ async fn add_posts_canonical_fields_over_http() {
     handle.join().unwrap();
     let request = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
     assert!(request.contains("\"schedule\":\"0 9 * * *\""), "{request}");
+    assert!(
+        request.contains("\"display\":\"0 9 * * * (UTC)\""),
+        "{request}"
+    );
     assert!(request.contains("\"workingDir\""), "{request}");
     assert!(request.contains("\"chatId\":\"local\""), "{request}");
     assert!(!request.contains("\"content\""), "{request}");

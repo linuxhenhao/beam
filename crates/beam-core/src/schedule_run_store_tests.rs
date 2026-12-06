@@ -463,3 +463,235 @@ fn replaced_active_run_is_not_mutated_by_the_old_settlement() {
     assert_eq!(control.task.repeat.as_ref().unwrap().completed, 0);
     let _ = std::fs::remove_dir_all(paths.root());
 }
+
+fn cron_input(id: &str, expr: &str, next_run_at: &str) -> CreateTaskInput {
+    CreateTaskInput {
+        id: Some(id.to_string()),
+        name: "cron task".to_string(),
+        schedule: expr.to_string(),
+        parsed: ParsedSchedule {
+            kind: ParsedScheduleKind::Cron,
+            run_at: None,
+            minutes: None,
+            expr: Some(expr.to_string()),
+            display: format!("{expr} (UTC)"),
+        },
+        prompt: "do work".to_string(),
+        working_dir: "/tmp".to_string(),
+        chat_id: "local".to_string(),
+        root_message_id: None,
+        scope: Some("chat".to_string()),
+        chat_type: None,
+        lark_app_id: None,
+        creator_chat_id: None,
+        creator_root_message_id: None,
+        creator_lark_app_id: None,
+        next_run_at: Some(next_run_at.to_string()),
+        repeat: None,
+        deliver: Some(ScheduleDeliver::Local),
+        enabled: None,
+    }
+}
+
+fn utc(value: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(value)
+        .expect("valid rfc3339")
+        .with_timezone(&Utc)
+}
+
+fn next_run(task: &ScheduledTask) -> DateTime<Utc> {
+    utc(task.next_run_at.as_deref().expect("next_run_at"))
+}
+
+#[test]
+fn cron_two_occurrences_stay_enabled_and_advance_strictly_forward() {
+    let _guard = serial();
+    let paths = temp_paths("cron-two");
+    create_task(
+        &paths,
+        cron_input("task-1", "0 9 * * *", "2026-01-01T09:00:00.000Z"),
+    )
+    .expect("create");
+
+    let first_now = utc("2026-01-01T10:00:00Z");
+    let first = claim(&paths, automatic_request("task-1"), first_now);
+    let first_outcome = super::schedule_run_settle::settle_run_if_current_at(
+        &paths,
+        &first.run.run_id,
+        first.run.claim_revision,
+        settled("first"),
+        first_now,
+    )
+    .expect("first settlement");
+    assert!(matches!(first_outcome, SettlementOutcome::Settled { .. }));
+    let after_first = get_task(&paths, "task-1").unwrap().unwrap();
+    assert!(after_first.enabled, "cron must stay enabled");
+    assert_eq!(next_run(&after_first), utc("2026-01-02T09:00:00Z"));
+    assert!(next_run(&after_first) > first_now);
+
+    let second_now = utc("2026-01-02T10:00:00Z");
+    let second = claim(&paths, automatic_request("task-1"), second_now);
+    assert_ne!(first.run.run_id, second.run.run_id);
+    let second_outcome = super::schedule_run_settle::settle_run_if_current_at(
+        &paths,
+        &second.run.run_id,
+        second.run.claim_revision,
+        settled("second"),
+        second_now,
+    )
+    .expect("second settlement");
+    assert!(matches!(second_outcome, SettlementOutcome::Settled { .. }));
+    let after_second = get_task(&paths, "task-1").unwrap().unwrap();
+    assert!(after_second.enabled, "cron must stay enabled");
+    assert_eq!(next_run(&after_second), utc("2026-01-03T09:00:00Z"));
+    assert!(next_run(&after_second) > second_now);
+    assert!(next_run(&after_second) > next_run(&after_first));
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[test]
+fn cron_pause_settlement_does_not_advance_or_reenable() {
+    let _guard = serial();
+    let paths = temp_paths("cron-pause");
+    create_task(
+        &paths,
+        cron_input("task-1", "0 9 * * *", "2026-01-01T09:00:00.000Z"),
+    )
+    .expect("create");
+    let now = utc("2026-01-01T10:00:00Z");
+    let result = claim(&paths, automatic_request("task-1"), now);
+    crate::schedule_store::update_task(
+        &paths,
+        "task-1",
+        crate::schedule_store::ScheduleTaskUpdate {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .expect("pause");
+    let paused = get_task(&paths, "task-1").unwrap().unwrap();
+    assert!(!paused.enabled);
+
+    let outcome = super::schedule_run_settle::settle_run_if_current_at(
+        &paths,
+        &result.run.run_id,
+        result.run.claim_revision,
+        settled("paused"),
+        now,
+    )
+    .unwrap();
+    assert!(matches!(outcome, SettlementOutcome::Settled { .. }));
+    let after = get_task(&paths, "task-1").unwrap().unwrap();
+    assert!(!after.enabled, "a paused task must not re-enable itself");
+    assert_eq!(after.next_run_at, paused.next_run_at);
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[test]
+fn cron_delete_settlement_does_not_resurrect_or_advance() {
+    let _guard = serial();
+    let paths = temp_paths("cron-delete");
+    create_task(
+        &paths,
+        cron_input("task-1", "0 9 * * *", "2026-01-01T09:00:00.000Z"),
+    )
+    .expect("create");
+    let now = utc("2026-01-01T10:00:00Z");
+    let result = claim(&paths, automatic_request("task-1"), now);
+    let before_delete = get_task(&paths, "task-1").unwrap().unwrap();
+    remove_task(&paths, "task-1").expect("delete");
+
+    let outcome = super::schedule_run_settle::settle_run_if_current_at(
+        &paths,
+        &result.run.run_id,
+        result.run.claim_revision,
+        settled("deleted"),
+        now,
+    )
+    .unwrap();
+    assert!(matches!(outcome, SettlementOutcome::Settled { .. }));
+    assert!(get_task(&paths, "task-1").unwrap().is_none());
+    let control = get_control(&paths, "task-1").unwrap().unwrap();
+    assert!(control.deleted);
+    assert!(!control.task.enabled);
+    assert_eq!(control.task.next_run_at, before_delete.next_run_at);
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[test]
+fn advance_past_settled_cron_skips_missed_occurrences() {
+    let _guard = serial();
+    let paths = temp_paths("cron-missed");
+    create_task(
+        &paths,
+        cron_input("task-1", "0 9 * * *", "2026-01-01T09:00:00.000Z"),
+    )
+    .expect("create");
+    let mut control = load_control_locked(&paths, "task-1").unwrap().unwrap();
+    let now = utc("2026-06-15T12:00:00Z");
+    advance_past_settled_locked(&paths, &mut control, now).expect("advance");
+    assert!(control.task.enabled, "cron must stay enabled");
+    assert_eq!(
+        control.task.next_run_at.as_deref(),
+        Some("2026-06-16T09:00:00.000Z")
+    );
+    let stored = get_control(&paths, "task-1").unwrap().unwrap();
+    assert_eq!(stored.task.next_run_at, control.task.next_run_at);
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[test]
+fn cron_finite_repeat_counts_once_per_terminal_settlement() {
+    let _guard = serial();
+    let paths = temp_paths("cron-repeat");
+    let mut input = cron_input("task-1", "0 9 * * *", "2026-01-01T09:00:00.000Z");
+    input.repeat = Some(ScheduleRepeat {
+        times: Some(2),
+        completed: 0,
+    });
+    create_task(&paths, input).expect("create");
+
+    let first_now = utc("2026-01-01T10:00:00Z");
+    let first = claim(&paths, automatic_request("task-1"), first_now);
+    super::schedule_run_settle::settle_run_if_current_at(
+        &paths,
+        &first.run.run_id,
+        first.run.claim_revision,
+        settled("first"),
+        first_now,
+    )
+    .unwrap();
+    let after_first = get_task(&paths, "task-1").unwrap().unwrap();
+    assert_eq!(after_first.repeat.as_ref().unwrap().completed, 1);
+    assert!(after_first.enabled);
+
+    let second_now = utc("2026-01-02T10:00:00Z");
+    let second = claim(&paths, automatic_request("task-1"), second_now);
+    let outcome = super::schedule_run_settle::settle_run_if_current_at(
+        &paths,
+        &second.run.run_id,
+        second.run.claim_revision,
+        settled("second"),
+        second_now,
+    )
+    .unwrap();
+    assert!(matches!(outcome, SettlementOutcome::Settled { .. }));
+    assert!(
+        get_task(&paths, "task-1").unwrap().is_none(),
+        "finite repeat removes the task after the last settlement"
+    );
+    let control = get_control(&paths, "task-1").unwrap().unwrap();
+    assert!(control.deleted);
+    assert_eq!(control.task.repeat.as_ref().unwrap().completed, 2);
+
+    let duplicate = super::schedule_run_settle::settle_run_if_current_at(
+        &paths,
+        &second.run.run_id,
+        second.run.claim_revision,
+        settled("second"),
+        second_now,
+    )
+    .unwrap();
+    assert!(matches!(duplicate, SettlementOutcome::Duplicate));
+    let _ = std::fs::remove_dir_all(paths.root());
+}

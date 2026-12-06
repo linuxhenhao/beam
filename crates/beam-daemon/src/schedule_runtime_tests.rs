@@ -157,6 +157,64 @@ async fn two_scans_with_blocked_executor_claim_once() {
 }
 
 #[tokio::test]
+async fn restarted_cron_skips_missed_occurrences_and_stays_enabled() {
+    let (paths, state, clock_ms) = local_state("runtime-cron-missed");
+    let mut input = due_task("task-1");
+    input.name = "cron task".to_string();
+    input.schedule = "0 9 * * *".to_string();
+    input.parsed = ParsedSchedule {
+        kind: ParsedScheduleKind::Cron,
+        run_at: None,
+        minutes: None,
+        expr: Some("0 9 * * *".to_string()),
+        display: "0 9 * * * (UTC)".to_string(),
+    };
+    // Many daily occurrences are already missed when the daemon restarts.
+    input.next_run_at = Some("2025-12-01T09:00:00.000Z".to_string());
+    input.repeat = None;
+    create_task(&paths, input).expect("create cron task");
+    let executor = BlockingExecutor::new(local_output_settlement("cron"));
+    let clock = FakeClock(clock_ms);
+
+    assert_eq!(
+        scan_once(&state, &clock, executor.clone())
+            .await
+            .expect("cron claim"),
+        1,
+        "only one catch-up run is claimed"
+    );
+    let _ = executor.started.acquire().await.expect("started");
+    let run_id = get_control(&paths, "task-1")
+        .unwrap()
+        .unwrap()
+        .active_run_id
+        .expect("active run");
+    executor.release.add_permits(1);
+    wait_for("cron settlement", || {
+        get_run(&paths, &run_id)
+            .unwrap()
+            .map(|run| matches!(run.settlement, beam_core::SettlementState::Settled))
+            .unwrap_or(false)
+    })
+    .await;
+
+    let task = list_tasks(&paths).unwrap().remove(0);
+    assert!(task.enabled, "cron must not self-disable");
+    let next = DateTime::parse_from_rfc3339(task.next_run_at.as_deref().expect("next occurrence"))
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(next > clock.now(), "next occurrence must be in the future");
+    assert_eq!(
+        scan_once(&state, &clock, executor.clone())
+            .await
+            .expect("scan after settlement"),
+        0,
+        "missed occurrences are not replayed"
+    );
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[tokio::test]
 async fn pause_completion_resume_then_next_occurrence() {
     let (paths, state, clock_ms) = local_state("runtime-pause");
     create_due(&paths, "task-1");

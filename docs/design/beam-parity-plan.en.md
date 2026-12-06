@@ -49,7 +49,7 @@ Same-named commands are not proof of parity; behavior must be tested on the actu
 
 Workflow parity includes DAG execution, human gates, ask hooks, activity terminalization, event-log persistence, recovery after daemon/worker crash, and side-effect idempotency.
 
-Schedule ingress is canonical through the daemon HTTP API. Legacy arrays are reported and archived rather than auto-migrated; run claiming and terminal settlement remain a later milestone.
+Schedule ingress is canonical through the daemon HTTP API. Legacy arrays are reported and archived rather than auto-migrated. Claimed runs and terminal settlement are implemented, and recurring five-field Cron advances on UTC occurrences without disabling itself; missed occurrences skip forward after a restart.
 
 ## Known Drift Policy
 
