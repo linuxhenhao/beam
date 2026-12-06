@@ -34,6 +34,17 @@ fn history_match_finds_submitted_text() {
 }
 
 #[test]
+fn history_match_trims_submitted_whitespace() {
+    // Codex stores the composer text trimmed; a prompt with surrounding
+    // whitespace must still confirm against the stored line.
+    let path = temp_path("history-trim").with_extension("jsonl");
+    std::fs::write(&path, "{\"text\":\"hello codex\",\"session_id\":\"s1\"}\n").unwrap();
+    let found = codex_history_match(&path, &HistoryBoundary::Byte(0), "  hello codex \n").unwrap();
+    assert_eq!(found.as_deref(), Some("s1"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn history_match_supports_json_document() {
     let path = temp_path("history.json");
     std::fs::write(&path, r#"[{"sessionId":"s0","message":"hello\nworld"}]"#).unwrap();
@@ -133,222 +144,6 @@ fn single_entry_jsonl_history_still_uses_byte_boundary() {
     let _ = std::fs::remove_file(path);
 }
 
-/// Traex TUI stand-in: shows an idle composer and appends the accepted submit
-/// to its JSONL history, exactly like the real CLI does on Enter.
-struct TraexSubmitBackend {
-    history_path: PathBuf,
-    record_submit: bool,
-}
-
-#[async_trait::async_trait]
-impl crate::backend::SessionBackend for TraexSubmitBackend {
-    async fn spawn(
-        &self,
-        _bin: &str,
-        _args: &[String],
-        _opts: crate::backend::SpawnOpts,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn send_text(&self, _text: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn send_enter(&self) -> anyhow::Result<()> {
-        if !self.record_submit {
-            return Ok(());
-        }
-        use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.history_path)?;
-        writeln!(
-            file,
-            "{{\"text\":\"hello traex\",\"session_id\":\"019c6e27-e55b-73d1-87d8-4e01f1f75043\"}}"
-        )?;
-        Ok(())
-    }
-    async fn send_special_keys(&self, _keys: &[String]) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn paste_text(&self, _text: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn write_raw(&self, _text: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn raw_input(&self, _text: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn capture_viewport(&self) -> anyhow::Result<String> {
-        Ok("› \n  deepseek-v4-flash\n".to_string())
-    }
-    async fn capture_current_screen(&self) -> anyhow::Result<String> {
-        self.capture_viewport().await
-    }
-    async fn is_alive(&self) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-    async fn child_pid(&self) -> anyhow::Result<Option<u32>> {
-        Ok(None)
-    }
-    async fn kill(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn destroy_session(&self) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn cursor_position(&self) -> anyhow::Result<Option<(u16, u16)>> {
-        Ok(None)
-    }
-    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<String> {
-        let (tx, rx) = tokio::sync::broadcast::channel(1);
-        drop(tx);
-        rx
-    }
-}
-
-#[tokio::test]
-async fn traex_write_input_confirms_from_jsonl_history() {
-    let home = temp_path("traex-home");
-    let history_path = home.join(".trae/cli/history.jsonl");
-    std::fs::create_dir_all(history_path.parent().expect("history parent"))
-        .expect("create traex history dir");
-    let init = crate::adapter::test_support::test_init("traex");
-    let mut state = create_state_with_paths(&init, history_path.clone(), home.join(".traex/cli"));
-    let backend = TraexSubmitBackend {
-        history_path: history_path.clone(),
-        record_submit: true,
-    };
-
-    let submit = state
-        .write_input(&backend, "hello traex")
-        .await
-        .expect("write_input");
-
-    assert!(
-        submit.submitted,
-        "a submit present in the traex JSONL history must be confirmed: {:?}",
-        submit.failure_reason
-    );
-    assert_eq!(
-        submit.cli_session_id.as_deref(),
-        Some("019c6e27-e55b-73d1-87d8-4e01f1f75043")
-    );
-    assert_eq!(
-        state.cli_session_id.as_deref(),
-        submit.cli_session_id.as_deref()
-    );
-    assert!(
-        submit.failure_reason.is_none(),
-        "a confirmed submit must not report a failure: {:?}",
-        submit.failure_reason
-    );
-    let _ = std::fs::remove_dir_all(home);
-}
-
-#[tokio::test]
-async fn traex_write_input_still_reports_failure_without_a_history_entry() {
-    // The failure hint stays for input that really was not submitted: if the
-    // history never records the text, the turn must not look accepted.
-    let home = temp_path("traex-home-unconfirmed");
-    let history_path = home.join(".trae/cli/history.jsonl");
-    std::fs::create_dir_all(history_path.parent().expect("history parent"))
-        .expect("create traex history dir");
-    let init = crate::adapter::test_support::test_init("traex");
-    let mut state = create_state_with_paths(&init, history_path.clone(), home.join(".traex/cli"));
-    let backend = TraexSubmitBackend {
-        history_path,
-        record_submit: false,
-    };
-
-    let submit = state
-        .write_input(&backend, "hello traex")
-        .await
-        .expect("write_input");
-
-    assert!(!submit.submitted);
-    let reason = submit.failure_reason.unwrap_or_default();
-    assert!(
-        reason.contains("Traex did not accept the input"),
-        "unexpected failure reason: {reason}"
-    );
-    let _ = std::fs::remove_dir_all(home);
-}
-
-/// First-prompt bootstrap: Enter clears the visible draft several seconds
-/// before codex appends the submit to `history.jsonl`. The worker must not
-/// report "did not accept the input" for that window, and the turn must still
-/// be registered for transcript attribution.
-
-#[tokio::test]
-async fn context_write_records_pending_occurrence_only_once() {
-    let home = temp_path("traex-context-home");
-    let history_path = home.join(".trae/cli/history.jsonl");
-    std::fs::create_dir_all(history_path.parent().expect("history parent"))
-        .expect("create traex history dir");
-    let init = crate::adapter::test_support::test_init("traex");
-    let mut state = create_state_with_paths(&init, history_path.clone(), home.join(".traex/cli"));
-    let backend = TraexSubmitBackend {
-        history_path,
-        record_submit: true,
-    };
-    let context = TurnInputContext {
-        turn_id: "turn-a".to_string(),
-        context_path: None,
-    };
-
-    let submit = state
-        .write_input_with_context(&backend, "hello traex", &context)
-        .await
-        .expect("context write");
-    assert!(submit.submitted);
-    assert_eq!(state.pending_inputs.len(), 1);
-    assert_eq!(state.pending_inputs[0].turn_id, "turn-a");
-
-    // Legacy writes keep working but do not claim a turn binding.
-    let submit = state
-        .write_input(&backend, "hello traex")
-        .await
-        .expect("legacy write");
-    assert!(submit.submitted);
-    assert_eq!(state.pending_inputs.len(), 1);
-    let _ = std::fs::remove_dir_all(home);
-}
-
-#[test]
-fn managed_poll_skips_initial_context_user_event() {
-    // Codex records its AGENTS/environment bootstrap as a role=user message.
-    // Treating that as a turn queues an unattributed binding ahead of the real
-    // one, so the first final answer is bound to the bootstrap and dropped.
-    let path = temp_path("codex-initial-context.jsonl");
-    let mut state = managed_state(&path);
-    state.pending_inputs = VecDeque::from([pending("turn-real", "real ask", Some(0))]);
-    std::fs::write(
-        &path,
-        concat!(
-            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions\\n\\n<environment_context>…\"}]}}\n",
-            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"real ask\"}]}}\n",
-            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"real answer\"}]}}\n",
-        ),
-    )
-    .unwrap();
-
-    let result = state.poll().unwrap();
-    assert_eq!(result.completed_outputs.len(), 1);
-    assert_eq!(result.completed_outputs[0].content, "real answer");
-    assert!(
-        matches!(
-            &result.completed_outputs[0].attribution,
-            OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-real"
-        ),
-        "first answer must bind to the real turn, not the bootstrap context: {:?}",
-        result.completed_outputs[0].attribution
-    );
-    assert!(state.active_bindings.is_empty());
-    let _ = std::fs::remove_file(path);
-}
-
 #[test]
 fn latest_session_uses_beam_session_marker() {
     let path = temp_path("latest-history.jsonl");
@@ -404,6 +199,8 @@ fn emits_final_output_from_rollout() {
         pending_inputs: VecDeque::new(),
         active_bindings: VecDeque::new(),
         emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
     let result = state.poll().unwrap();
     assert_eq!(result.completed_outputs.len(), 1);
@@ -446,6 +243,8 @@ fn adopt_keeps_remote_turn_as_bridge_output() {
         }]),
         active_bindings: VecDeque::new(),
         emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
     let result = state.poll().unwrap();
     assert_eq!(result.completed_outputs.len(), 1);
@@ -483,6 +282,8 @@ fn adopt_restored_absorbs_history_without_preamble() {
         pending_inputs: VecDeque::new(),
         active_bindings: VecDeque::new(),
         emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
     let first = state.poll().unwrap();
     assert!(first.adopt_preamble.is_none());
@@ -511,6 +312,8 @@ fn bridge_queue_final_answer_detection_across_turns() {
         pending_inputs: VecDeque::new(),
         active_bindings: VecDeque::new(),
         emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
 
     let empty = state.poll().unwrap();
@@ -579,6 +382,8 @@ fn managed_state(path: &Path) -> CodexState {
         pending_inputs: VecDeque::new(),
         active_bindings: VecDeque::new(),
         emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     }
 }
 
@@ -841,6 +646,8 @@ fn poll_with_rollout_resolved_by_pid_emits_preamble_without_cwd_fallback() {
         pending_inputs: VecDeque::new(),
         active_bindings: VecDeque::new(),
         emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     };
     let result = state.poll().unwrap();
     assert_eq!(

@@ -41,6 +41,49 @@ pub(crate) fn should_emit_cli_exit(consecutive_dead: &mut usize, alive: bool) ->
     *consecutive_dead >= CLI_DEAD_CONFIRM_ATTEMPTS
 }
 
+/// Delay before a `submitted: false` result is reported to the user. Codex's
+/// first prompt can take several seconds to reach `history.jsonl` even after
+/// the composer accepted it; the adapter recheck runs at the end of this
+/// window and suppresses the notice when the input did land.
+const SUBMIT_RECHECK_DELAY: Duration = Duration::from_secs(20);
+
+/// Defer the submit-failure notice, then give the adapter one chance to prove
+/// the input was consumed after all (botmux's deferred-recheck behaviour).
+fn schedule_submit_recheck(
+    adapter: Arc<Mutex<CliAdapter>>,
+    stdout: Arc<Mutex<tokio::io::Stdout>>,
+    content: String,
+    turn_id: String,
+    message: String,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(SUBMIT_RECHECK_DELAY).await;
+        let confirmed = {
+            let mut adapter = adapter.lock().await;
+            adapter.recheck_submit(&content, &turn_id).await
+        };
+        match confirmed {
+            Ok(SubmitRecheck::Confirmed { cli_session_id }) => {
+                info!(
+                    %turn_id,
+                    "deferred submit recheck confirmed the input; suppressing warning"
+                );
+                if let Some(cli_session_id) = cli_session_id {
+                    let _ = send_message(&stdout, &WorkerToDaemon::CliSessionId { cli_session_id })
+                        .await;
+                }
+            }
+            Ok(SubmitRecheck::Unconfirmed) => {
+                let _ = send_message(&stdout, &WorkerToDaemon::UserNotify { message }).await;
+            }
+            Err(err) => {
+                warn!(%turn_id, "deferred submit recheck failed: {err:#}");
+                let _ = send_message(&stdout, &WorkerToDaemon::UserNotify { message }).await;
+            }
+        }
+    });
+}
+
 pub async fn run(init: InitConfig) -> Result<()> {
     set_worker_generation(init.worker_generation);
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -574,7 +617,13 @@ pub async fn run(init: InitConfig) -> Result<()> {
             let message = submit
                 .failure_reason
                 .unwrap_or_else(|| "CLI submit could not be confirmed".to_string());
-            send_message(&stdout, &WorkerToDaemon::UserNotify { message }).await?;
+            schedule_submit_recheck(
+                adapter.clone(),
+                stdout.clone(),
+                init.prompt.clone(),
+                turn_context.turn_id.clone(),
+                message,
+            );
         }
     }
 
@@ -781,7 +830,13 @@ pub async fn run(init: InitConfig) -> Result<()> {
                     let message = submit
                         .failure_reason
                         .unwrap_or_else(|| "CLI submit could not be confirmed".to_string());
-                    send_message(&stdout, &WorkerToDaemon::UserNotify { message }).await?;
+                    schedule_submit_recheck(
+                        adapter.clone(),
+                        stdout.clone(),
+                        content.clone(),
+                        turn_context.turn_id.clone(),
+                        message,
+                    );
                 }
             }
             DaemonToWorker::RawInput { content, turn_id } => {

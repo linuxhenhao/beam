@@ -53,6 +53,16 @@ pub struct SubmitResult {
     pub failure_reason: Option<String>,
 }
 
+/// Outcome of a deferred submit recheck (see [`Adapter::recheck_submit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitRecheck {
+    /// The CLI consumed the input after all. `cli_session_id` is set only when
+    /// the adapter could prove which native session owns it.
+    Confirmed { cli_session_id: Option<String> },
+    /// No evidence that the CLI consumed the input.
+    Unconfirmed,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PollResult {
     pub cli_session_id: Option<String>,
@@ -112,6 +122,14 @@ pub trait Adapter: Send + std::fmt::Debug {
         _context: &TurnInputContext,
     ) -> Result<SubmitResult> {
         self.write_input(backend, content).await
+    }
+
+    /// Re-check a submit that previously returned `submitted: false` after the
+    /// worker's deferred delay. [`SubmitRecheck::Confirmed`] suppresses the
+    /// failure notice; [`SubmitRecheck::Unconfirmed`] lets it through. Adapters
+    /// without a recheckable receipt use the default and stay unconfirmed.
+    async fn recheck_submit(&mut self, _content: &str, _turn_id: &str) -> Result<SubmitRecheck> {
+        Ok(SubmitRecheck::Unconfirmed)
     }
 
     /// Drain the CLI transcript and report newly completed final output.
@@ -174,6 +192,10 @@ impl CliAdapter {
         self.inner
             .write_input_with_context(backend, content, context)
             .await
+    }
+
+    pub async fn recheck_submit(&mut self, content: &str, turn_id: &str) -> Result<SubmitRecheck> {
+        self.inner.recheck_submit(content, turn_id).await
     }
 
     pub fn poll(&mut self) -> Result<PollResult> {

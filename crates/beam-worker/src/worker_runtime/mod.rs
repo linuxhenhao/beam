@@ -23,7 +23,9 @@ pub(crate) use unicode_width::UnicodeWidthChar;
 pub(crate) use uuid::Uuid;
 
 pub(crate) use crate::adapter::CliAdapter;
-pub(crate) use crate::adapter::{OutputAttribution, PollResult, ResolveOutcome, TurnInputContext};
+pub(crate) use crate::adapter::{
+    OutputAttribution, PollResult, ResolveOutcome, SubmitRecheck, TurnInputContext,
+};
 pub(crate) use crate::adapter::{TUI_READY_TIMEOUT, wait_for_ready};
 pub(crate) use crate::backend::{SessionBackend, SpawnOpts};
 pub(crate) use beam_core::cli_specs::ReadyProbe;

@@ -26,6 +26,8 @@ fn state_for(path: &Path) -> CodexState {
         pending_inputs: VecDeque::new(),
         active_bindings: VecDeque::new(),
         emitted_output_sources: HashSet::new(),
+        unconfirmed_submit: None,
+        saw_final_answer_phase: false,
     }
 }
 
