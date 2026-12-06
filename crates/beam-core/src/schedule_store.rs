@@ -3,7 +3,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use anyhow::Result;
 use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,10 +12,6 @@ use uuid::Uuid;
 use crate::BeamPaths;
 use crate::persist::atomic_write_json;
 use crate::schedule_run_store::{RunDeliveryState, RunExecutionState, SettlementState};
-
-#[path = "schedule_store_legacy.rs"]
-mod legacy;
-pub use legacy::import_legacy_task;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -106,17 +101,17 @@ pub struct ScheduledTask {
     #[serde(default)]
     pub deliver: ScheduleDeliver,
     /// Display projection of the currently claimed run, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
     /// Display projection of the last terminal run; never the source of truth
     /// for ownership or repeat accounting.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_execution: Option<RunExecutionState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_delivery: Option<RunDeliveryState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_settlement: Option<SettlementState>,
 }
 
@@ -151,8 +146,7 @@ pub struct CreateTaskInput {
     pub repeat: Option<ScheduleRepeat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver: Option<ScheduleDeliver>,
-    /// New canonical tasks default to enabled. Explicit legacy imports force
-    /// this to `false` so an import cannot start executing by accident.
+    /// New canonical tasks default to enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 }
@@ -194,50 +188,6 @@ pub struct ScheduleTaskUpdate {
     pub deliver: Option<ScheduleDeliver>,
 }
 
-/// Explicit request to import one legacy array record into the canonical map.
-/// The caller must supply every field the legacy record could not describe.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyImportInput {
-    pub legacy_id: String,
-    pub task: CreateTaskInput,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ScheduleStoreShape {
-    Missing,
-    Canonical,
-    LegacyArray,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyScheduleRecord {
-    pub index: usize,
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub schedule_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    /// Canonical information absent from the legacy record. Import also needs
-    /// an explicit prompt/schedule split, route, and first occurrence.
-    pub missing_fields: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduleStoreInspection {
-    pub store_state: ScheduleStoreShape,
-    pub migration_required: bool,
-    pub tasks: Vec<ScheduledTask>,
-    pub legacy_records: Vec<LegacyScheduleRecord>,
-}
-
 #[derive(Debug, Error)]
 pub enum ScheduleStoreError {
     #[error(
@@ -248,16 +198,10 @@ pub enum ScheduleStoreError {
         existing_input_hash: String,
         incoming_input_hash: String,
     },
-    #[error(
-        "MigrationRequired: {path} is a legacy array with {legacy_count} record(s); import explicitly before mutating it"
-    )]
-    MigrationRequired { path: String, legacy_count: usize },
     #[error("CorruptScheduleStore: {path}: {message}")]
     Corrupt { path: String, message: String },
     #[error("InvalidScheduleInput: {0}")]
     InvalidInput(String),
-    #[error("LegacyScheduleImport: {0}")]
-    LegacyImport(String),
     #[error("ScheduleStoreWrite: {0}")]
     Write(String),
     #[error(transparent)]
@@ -434,150 +378,11 @@ pub fn update_task(
     Ok(Some(updated))
 }
 
-pub fn mark_run(
-    paths: &BeamPaths,
-    id: &str,
-    success: bool,
-    error: Option<&str>,
-    delivery_error: Option<&str>,
-) -> Result<(), ScheduleStoreError> {
-    let _guard = lock_store();
-    let mut tasks = load_canonical_tasks(paths)?;
-    let Some(task) = tasks.get_mut(id) else {
-        return Ok(());
-    };
-
-    task.last_run_at = Some(UtcNow::now());
-    task.last_status = Some(if success {
-        "ok".to_string()
-    } else {
-        "error".to_string()
-    });
-    task.last_error = if success {
-        None
-    } else {
-        error.map(|s| s.to_string())
-    };
-    task.last_delivery_error = delivery_error.map(|s| s.to_string());
-
-    if let Some(repeat) = task.repeat.as_mut() {
-        repeat.completed = repeat.completed.saturating_add(1);
-        if matches!(repeat.times, Some(times) if times > 0 && repeat.completed >= times) {
-            let removed = task.clone();
-            tasks.remove(id);
-            crate::schedule_run_store::delete_control_locked(paths, &removed)?;
-            save_tasks(paths, &tasks)?;
-            return Ok(());
-        }
-    }
-
-    // Compute next_run_at based on schedule kind.
-    let now = chrono::Utc::now();
-    match task.parsed.kind {
-        ParsedScheduleKind::Once => {
-            task.enabled = false;
-            task.next_run_at = None;
-        }
-        ParsedScheduleKind::Interval => {
-            if let Some(minutes) = task.parsed.minutes {
-                let next = now + chrono::Duration::minutes(minutes as i64);
-                task.next_run_at = Some(next.to_rfc3339_opts(SecondsFormat::Millis, true));
-            }
-        }
-        ParsedScheduleKind::Cron => match task.parsed.expr.as_deref() {
-            Some(expr) => match crate::schedule_cron::next_utc_occurrence_rfc3339(expr, now) {
-                Ok(next) => task.next_run_at = Some(next),
-                Err(err) => task.last_error = Some(err),
-            },
-            None => {
-                task.last_error = Some("cron schedule is missing parsed.expr".to_string());
-            }
-        },
-    }
-
-    if let Some(task) = tasks.get(id).cloned() {
-        crate::schedule_run_store::update_control_locked(paths, &task)?;
-    }
-    save_tasks(paths, &tasks)?;
-    Ok(())
-}
-
 pub fn list_tasks(paths: &BeamPaths) -> Result<Vec<ScheduledTask>, ScheduleStoreError> {
     let _guard = lock_store();
     crate::schedule_run_store::reconcile_control_and_map_locked(paths)?;
     let tasks = load_canonical_tasks(paths)?;
     Ok(tasks.values().cloned().collect())
-}
-
-/// Read-only view of the schedule store. Legacy arrays are reported with an
-/// import inventory instead of being converted or overwritten.
-pub fn inspect_schedule_store(
-    paths: &BeamPaths,
-) -> Result<ScheduleStoreInspection, ScheduleStoreError> {
-    let _guard = lock_store();
-    let path = paths.schedules_json();
-    let raw = read_optional(&path)?;
-    let (store_state, mut tasks, mut legacy_records) = match raw {
-        None => (ScheduleStoreShape::Missing, BTreeMap::new(), Vec::new()),
-        Some(raw) if raw.trim().is_empty() => {
-            (ScheduleStoreShape::Missing, BTreeMap::new(), Vec::new())
-        }
-        Some(raw) => {
-            let value = parse_json(&path, &raw)?;
-            match value {
-                serde_json::Value::Array(items) => (
-                    ScheduleStoreShape::LegacyArray,
-                    BTreeMap::new(),
-                    legacy::parse_legacy_inventory(&items, "schedules.json")?,
-                ),
-                serde_json::Value::Object(_) => {
-                    let tasks = parse_canonical_map(&path, value)?;
-                    (ScheduleStoreShape::Canonical, tasks, Vec::new())
-                }
-                _ => {
-                    return Err(corrupt_store(
-                        &path,
-                        "top-level JSON must be an object map or a legacy array",
-                    ));
-                }
-            }
-        }
-    };
-
-    if matches!(store_state, ScheduleStoreShape::Canonical) {
-        crate::schedule_run_store::reconcile_control_and_map_locked(paths)?;
-        tasks = load_canonical_tasks(paths)?;
-    }
-
-    if matches!(store_state, ScheduleStoreShape::Canonical)
-        && let Some(archive_raw) = read_optional(&paths.schedules_legacy_json())?
-        && !archive_raw.trim().is_empty()
-    {
-        let archive_path = paths.schedules_legacy_json();
-        let value = parse_json(&archive_path, &archive_raw)?;
-        let items = value.as_array().ok_or_else(|| {
-            corrupt_store(
-                &archive_path,
-                "legacy archive must remain a top-level array",
-            )
-        })?;
-        for record in legacy::parse_legacy_inventory(items, "schedules.legacy.json")? {
-            let already_imported = match &record.schedule_id {
-                Some(id) => tasks.contains_key(id),
-                None => false,
-            };
-            if !already_imported {
-                legacy_records.push(record);
-            }
-        }
-    }
-
-    Ok(ScheduleStoreInspection {
-        store_state,
-        migration_required: !legacy_records.is_empty(),
-        tasks: tasks.into_values().collect(),
-        legacy_records,
-    })
 }
 
 pub fn append_output_log(
@@ -605,10 +410,9 @@ fn load_canonical_tasks(
     }
     let value = parse_json(&path, &raw)?;
     match value {
-        serde_json::Value::Array(items) => Err(ScheduleStoreError::MigrationRequired {
-            path: path.display().to_string(),
-            legacy_count: items.len(),
-        }),
+        serde_json::Value::Array(_) => {
+            Err(corrupt_store(&path, "top-level JSON must be an object map"))
+        }
         serde_json::Value::Object(_) => parse_canonical_map(&path, value),
         _ => Err(corrupt_store(&path, "top-level JSON must be an object map")),
     }

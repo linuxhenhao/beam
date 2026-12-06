@@ -55,6 +55,35 @@ fn interval_input(id: &str) -> CreateTaskInput {
     }
 }
 
+fn once_input(id: &str) -> CreateTaskInput {
+    CreateTaskInput {
+        id: Some(id.to_string()),
+        name: "run once".to_string(),
+        schedule: "once".to_string(),
+        parsed: ParsedSchedule {
+            kind: ParsedScheduleKind::Once,
+            run_at: None,
+            minutes: None,
+            expr: None,
+            display: "once".to_string(),
+        },
+        prompt: "do work".to_string(),
+        working_dir: "/tmp".to_string(),
+        chat_id: "local".to_string(),
+        root_message_id: None,
+        scope: Some("chat".to_string()),
+        chat_type: None,
+        lark_app_id: None,
+        creator_chat_id: None,
+        creator_root_message_id: None,
+        creator_lark_app_id: None,
+        next_run_at: Some("2026-01-01T00:00:00.000Z".to_string()),
+        repeat: None,
+        deliver: Some(ScheduleDeliver::Local),
+        enabled: None,
+    }
+}
+
 fn config() -> FrozenExecutionConfig {
     FrozenExecutionConfig {
         lark_app_id: "local".to_string(),
@@ -135,6 +164,23 @@ fn claim_persists_run_control_and_map_before_spawn() {
 }
 
 #[test]
+fn task_without_control_is_not_auto_imported() {
+    let _guard = serial();
+    let paths = temp_paths("no-control");
+    create_task(&paths, interval_input("task-1")).expect("create");
+    std::fs::remove_file(paths.schedule_control_json("task-1")).expect("remove control");
+
+    reconcile_control_and_map(&paths).expect("reconcile");
+    assert!(get_control(&paths, "task-1").unwrap().is_none());
+
+    let blocked = claim_run(&paths, automatic_request("task-1"), Utc::now()).unwrap();
+    assert!(
+        matches!(blocked, ClaimOutcome::Blocked(ref blocked) if blocked.reason == "missing_task")
+    );
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[test]
 fn settlement_counts_repeat_once_and_duplicate_is_noop() {
     let _guard = serial();
     let paths = temp_paths("settle");
@@ -169,6 +215,26 @@ fn settlement_counts_repeat_once_and_duplicate_is_noop() {
     assert!(matches!(duplicate, SettlementOutcome::Duplicate));
     let task = get_task(&paths, "task-1").unwrap().unwrap();
     assert_eq!(task.repeat.as_ref().unwrap().completed, 1);
+    let _ = std::fs::remove_dir_all(paths.root());
+}
+
+#[test]
+fn once_settlement_disables_and_clears_next_run() {
+    let _guard = serial();
+    let paths = temp_paths("once-settle");
+    create_task(&paths, once_input("task-1")).expect("create");
+    let result = claim(&paths, automatic_request("task-1"), Utc::now());
+    let outcome = settle_run_if_current(
+        &paths,
+        &result.run.run_id,
+        result.run.claim_revision,
+        settled("once done"),
+    )
+    .unwrap();
+    assert!(matches!(outcome, SettlementOutcome::Settled { .. }));
+    let task = get_task(&paths, "task-1").unwrap().unwrap();
+    assert!(!task.enabled);
+    assert!(task.next_run_at.is_none());
     let _ = std::fs::remove_dir_all(paths.root());
 }
 

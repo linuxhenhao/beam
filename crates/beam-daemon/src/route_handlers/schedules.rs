@@ -1,18 +1,15 @@
 use super::*;
 use beam_core::{
-    ClaimOutcome, CreateTaskInput, LegacyImportInput, ScheduleStoreError, ScheduleTaskUpdate,
-    create_task, get_task, import_legacy_task, inspect_schedule_store, remove_task, update_task,
+    ClaimOutcome, CreateTaskInput, ScheduleStoreError, ScheduleTaskUpdate, create_task, get_task,
+    list_tasks, remove_task, update_task,
 };
 use serde::Deserialize;
 use std::sync::Arc;
 
 fn schedule_error(err: ScheduleStoreError) -> (StatusCode, String) {
     let status = match &err {
-        ScheduleStoreError::IdempotencyConflict { .. }
-        | ScheduleStoreError::MigrationRequired { .. } => StatusCode::CONFLICT,
-        ScheduleStoreError::InvalidInput(_) | ScheduleStoreError::LegacyImport(_) => {
-            StatusCode::BAD_REQUEST
-        }
+        ScheduleStoreError::IdempotencyConflict { .. } => StatusCode::CONFLICT,
+        ScheduleStoreError::InvalidInput(_) => StatusCode::BAD_REQUEST,
         ScheduleStoreError::Corrupt { .. }
         | ScheduleStoreError::Write(_)
         | ScheduleStoreError::Io(_)
@@ -24,9 +21,8 @@ fn schedule_error(err: ScheduleStoreError) -> (StatusCode, String) {
 pub(crate) async fn list_schedules_api(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let inspection = inspect_schedule_store(&state.paths).map_err(schedule_error)?;
-    let value = serde_json::to_value(inspection).map_err(internal_error)?;
-    Ok(Json(value))
+    let tasks = list_tasks(&state.paths).map_err(schedule_error)?;
+    Ok(Json(serde_json::json!({ "tasks": tasks })))
 }
 
 pub(crate) async fn create_schedule_api(
@@ -88,19 +84,6 @@ pub(crate) async fn delete_schedule_api(
         return Err((StatusCode::NOT_FOUND, format!("schedule {id} not found")));
     }
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
-}
-
-pub(crate) async fn import_legacy_schedule_api(
-    State(state): State<AppState>,
-    Json(input): Json<LegacyImportInput>,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
-    let task = import_legacy_task(&state.paths, input).map_err(schedule_error)?;
-    let inspection = inspect_schedule_store(&state.paths).map_err(schedule_error)?;
-    let value = serde_json::json!({
-        "task": task,
-        "migrationRequired": inspection.migration_required,
-    });
-    Ok((StatusCode::CREATED, Json(value)))
 }
 
 #[derive(Debug, Default, Deserialize)]

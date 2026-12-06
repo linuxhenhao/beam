@@ -1,9 +1,7 @@
 use super::api_client;
 use crate::*;
 use anyhow::{Context, Result, bail};
-use beam_core::{
-    CreateTaskInput, LegacyImportInput, ScheduleDeliver, ScheduleRepeat, ScheduleTaskUpdate,
-};
+use beam_core::{CreateTaskInput, ScheduleDeliver, ScheduleRepeat, ScheduleTaskUpdate};
 use serde_json::Value;
 
 pub(crate) async fn cmd_schedule(args: Vec<String>, paths: &BeamPaths) -> Result<()> {
@@ -17,7 +15,6 @@ pub(crate) async fn cmd_schedule(args: Vec<String>, paths: &BeamPaths) -> Result
         "pause" | "disable" => set_enabled(paths, rest, false).await,
         "resume" | "enable" => set_enabled(paths, rest, true).await,
         "run" => run_schedule(paths, rest).await,
-        "import" => import_schedule(paths, rest).await,
         "logs" => show_logs(paths, rest),
         _ => bail!("未知子命令: {sub}"),
     }
@@ -93,35 +90,6 @@ async fn list_schedules(paths: &BeamPaths) -> Result<()> {
         .send()
         .await?;
     let value = send_json(resp).await?;
-    if value
-        .get("migrationRequired")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        eprintln!(
-            "warning: legacy schedule array detected; explicit `beam schedule import` is required"
-        );
-        if let Some(records) = value.get("legacyRecords").and_then(Value::as_array) {
-            for record in records {
-                let id = record
-                    .get("scheduleId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("<missing scheduleId>");
-                let missing = record
-                    .get("missingFields")
-                    .and_then(Value::as_array)
-                    .map(|fields| {
-                        fields
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                eprintln!("  legacy {id}: missing {missing}");
-            }
-        }
-    }
     let tasks = value
         .get("tasks")
         .and_then(Value::as_array)
@@ -370,43 +338,6 @@ async fn run_schedule(paths: &BeamPaths, rest: &[String]) -> Result<()> {
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("daemon response missing runId: {value}"))?;
     println!("{run_id}");
-    Ok(())
-}
-
-async fn import_schedule(paths: &BeamPaths, rest: &[String]) -> Result<()> {
-    let options = parse_options(rest)?;
-    let Some(legacy_id) = options.positional.first().cloned() else {
-        bail!(
-            "Usage: beam schedule import <legacyId> --schedule ... --prompt ... --working-dir ... --chat-id ..."
-        );
-    };
-    if options.schedule.is_none() {
-        bail!("--schedule is required; legacy content cannot be split automatically");
-    }
-    if options.prompt.is_none() {
-        bail!("--prompt is required; legacy content cannot be split automatically");
-    }
-    if options.working_dir.is_none() {
-        bail!("--working-dir is required; legacy records do not include it");
-    }
-    if options.chat_id.is_none() {
-        bail!("--chat-id is required; legacy records do not include route data");
-    }
-    let schedule = options.schedule.clone().unwrap_or_default();
-    let prompt = options.prompt.clone().unwrap_or_default();
-    let input = build_task_input(options, schedule, prompt)?;
-    let api = api_client(paths).await?;
-    let body = LegacyImportInput {
-        legacy_id,
-        task: input,
-    };
-    let resp = api
-        .post(format!("{}/api/schedules/import", api.base()))
-        .json(&body)
-        .send()
-        .await?;
-    let value = send_json(resp).await?;
-    println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }
 

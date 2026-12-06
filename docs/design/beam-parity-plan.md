@@ -154,7 +154,7 @@ Rust 版最终需要完整对标当前 TS 版 beam，而不是只复刻核心消
 | **交互式 setup 向导**（飞书扫码创建 / 手动凭证） | ✅ |
 | session store 迁移（TS→Rust sessions） | ✅ 已有 legacy `sessions.json` 转换并可备份冲突目标 |
 | dashboard | ⚠️ 已改为动态 api_addr 打开，补了 preferences/connectors/auth 登录 cookie、webhook 列表和 session terminal proxy，但 dashboard 完整 token/写权限与 terminal relay 体验仍可继续收尾 |
-| schedule | ✅ CLI 走 daemon API；canonical CRUD、legacy 归档/显式导入、claimed runs/终态结算、五字段 UTC Cron 周期推进均已落地 |
+| schedule | ✅ CLI 走 daemon API；canonical CRUD、claimed runs/终态结算、五字段 UTC Cron 周期推进均已落地；`schedules.json` 仅接受 canonical map，数组或损坏 JSON 直接报错 |
 | report | ⚠️ 已接入 daemon `/sessions/{id}/report`，但仍是简化版编排回报，不是 TS 的完整 ask/report 流程 |
 | ask | ⚠️ Rust 已有 `/api/asks` 与长轮询闭环，但卡片/审批/多问多选还只覆盖基础路径 |
 | hook | ⚠️ Rust 已有 `beam hook <cliId>` 的 payload 解析和 `/api/asks` 回填，但还没补齐所有 CLI 形状 |

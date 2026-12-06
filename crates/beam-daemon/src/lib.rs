@@ -676,7 +676,6 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
             "/api/schedules",
             get(list_schedules_api).post(create_schedule_api),
         )
-        .route("/api/schedules/import", post(import_legacy_schedule_api))
         .route(
             "/api/schedules/{id}",
             get(get_schedule_api)

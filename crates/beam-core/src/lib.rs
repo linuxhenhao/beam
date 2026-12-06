@@ -73,11 +73,9 @@ pub use schedule_run_store::{
     settle_run_if_current,
 };
 pub use schedule_store::{
-    CreateTaskInput, LegacyImportInput, LegacyScheduleRecord, ParsedSchedule, ParsedScheduleKind,
-    ScheduleChatType, ScheduleDeliver, ScheduleRepeat, ScheduleStoreError, ScheduleStoreInspection,
-    ScheduleStoreShape, ScheduleTaskUpdate, ScheduledTask, append_output_log, create_task,
-    get_task, import_legacy_task, inspect_schedule_store, list_tasks, mark_run, remove_task,
-    update_task, validate_create_task_input,
+    CreateTaskInput, ParsedSchedule, ParsedScheduleKind, ScheduleChatType, ScheduleDeliver,
+    ScheduleRepeat, ScheduleStoreError, ScheduleTaskUpdate, ScheduledTask, append_output_log,
+    create_task, get_task, list_tasks, remove_task, update_task, validate_create_task_input,
 };
 pub use session::{
     AdoptedFrom, AgentAttention, ChatMode, PendingResponseCardState, Session, SessionScope,

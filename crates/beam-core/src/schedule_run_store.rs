@@ -71,22 +71,21 @@ pub struct FrozenExecutionConfig {
     pub lark_app_id: String,
     pub cli_id: String,
     pub cli_bin: String,
-    #[serde(default)]
     pub cli_args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cgroup_slice: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendKind>,
     pub working_dir: String,
     pub prompt: String,
     pub chat_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub root_message_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_type: Option<ScheduleChatType>,
     pub deliver: ScheduleDeliver,
 }
@@ -111,7 +110,7 @@ pub enum RunExecutionState {
     Spawned,
     Running,
     OutputReady {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         output_ref: Option<String>,
     },
     Failed {
@@ -120,7 +119,6 @@ pub enum RunExecutionState {
     Cancelled,
     Timeout,
     Unknown {
-        #[serde(default)]
         reason: Option<String>,
     },
 }
@@ -146,22 +144,12 @@ impl RunExecutionState {
 #[serde(rename_all = "camelCase", tag = "state")]
 pub enum RunDeliveryState {
     NotRequired,
-    LocalSaved {
-        path: String,
-        digest: String,
-    },
+    LocalSaved { path: String, digest: String },
     Pending,
     Delivered,
-    Partial {
-        #[serde(default)]
-        reason: Option<String>,
-    },
-    Failed {
-        reason: String,
-    },
-    Unknown {
-        reason: String,
-    },
+    Partial { reason: Option<String> },
+    Failed { reason: String },
+    Unknown { reason: String },
 }
 
 impl RunDeliveryState {
@@ -215,13 +203,13 @@ pub struct ScheduleRun {
     pub execution: RunExecutionState,
     pub delivery: RunDeliveryState,
     pub settlement: SettlementState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -237,15 +225,12 @@ pub struct ScheduleControl {
     pub revision: u64,
     pub task: ScheduledTask,
     pub deleted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_claim_revision: Option<u64>,
-    #[serde(default)]
     pub settled_run_ids: Vec<String>,
-    #[serde(default)]
     pub created_at: String,
-    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -275,9 +260,9 @@ pub struct ClaimResult {
 #[serde(rename_all = "camelCase")]
 pub struct ClaimBlocked {
     pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
 }
 
@@ -398,13 +383,6 @@ fn reconcile_locked(paths: &BeamPaths) -> Result<(), ScheduleStoreError> {
             tasks.insert(control.task_id.clone(), projected);
             changed = true;
         }
-    }
-    for (task_id, task) in tasks.clone() {
-        if controls.iter().any(|control| control.task_id == task_id) {
-            continue;
-        }
-        let control = new_control(task);
-        save_control_locked(paths, &control)?;
     }
     if changed {
         save_tasks_locked(paths, &tasks)?;
