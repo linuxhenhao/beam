@@ -233,6 +233,11 @@ fn make_attention_req(
 ) -> FinalOutputRequest {
     FinalOutputRequest {
         content: content.to_string(),
+        turn_id: None,
+        turn_context_file: None,
+        turn_context: None,
+        response_kind: None,
+        publication_id: None,
         mentions: vec![],
         mention_back: true,
         no_mention: false,

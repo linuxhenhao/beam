@@ -11,6 +11,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use beam_core::{ResponseKind, SendSource};
+
 use crate::prompt::ObservedBot;
 use crate::*;
 
@@ -30,15 +32,33 @@ pub(crate) fn final_output_footer_recipient_open_id(
     paths: &BeamPaths,
     session: &Session,
 ) -> Option<String> {
+    final_output_footer_recipient_for(
+        paths,
+        &session.lark_app_id,
+        session.quote_target_sender_open_id.as_deref(),
+        session.owner_open_id.as_deref(),
+    )
+}
+
+/// Resolve the footer recipient for an already-resolved send context.
+///
+/// Explicit turns pass their frozen sender/owner fallback here instead of the
+/// session's current reply projection.
+pub(crate) fn final_output_footer_recipient_for(
+    paths: &BeamPaths,
+    lark_app_id: &str,
+    quote_sender_open_id: Option<&str>,
+    owner_fallback_open_id: Option<&str>,
+) -> Option<String> {
     // Collect candidates in priority order: quote-target-sender > owner
     let mut candidates: Vec<&str> = Vec::with_capacity(2);
-    if let Some(s) = session.quote_target_sender_open_id.as_deref() {
+    if let Some(s) = quote_sender_open_id {
         let s = s.trim();
         if !s.is_empty() {
             candidates.push(s);
         }
     }
-    if let Some(s) = session.owner_open_id.as_deref() {
+    if let Some(s) = owner_fallback_open_id {
         let s = s.trim();
         if !s.is_empty() {
             candidates.push(s);
@@ -49,7 +69,7 @@ pub(crate) fn final_output_footer_recipient_open_id(
         return None;
     }
 
-    let known_bot_ids = load_known_bot_open_ids_for_app(paths, &session.lark_app_id);
+    let known_bot_ids = load_known_bot_open_ids_for_app(paths, lark_app_id);
 
     // Dedup + human-first: return the first candidate that is NOT a known bot.
     let mut seen: HashSet<&str> = HashSet::new();
@@ -150,21 +170,6 @@ pub(crate) fn build_contextual_reply_card(
 // ---------------------------------------------------------------------------
 // mention helpers
 // ---------------------------------------------------------------------------
-
-/// Resolve the mention-back target open_id from the session.
-pub(crate) fn resolve_mention_back_target(session: &Session) -> Result<String> {
-    session
-        .quote_target_sender_open_id
-        .as_deref()
-        .or(session.owner_open_id.as_deref())
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| v.trim().to_string())
-        .with_context(|| {
-            "--mention-back requires a sender to mention, but the session has no \
-             quote_target_sender_open_id or owner_open_id. \
-             Use --mention <open_id[:name]> or --no-mention instead."
-        })
-}
 
 /// Auto-inject bot @-mentions in body text (P1-5: bot-to-bot mention).
 pub(crate) fn auto_inject_bot_mentions(
@@ -347,101 +352,6 @@ pub(crate) fn off_topic_sub_bot_hint(
     None
 }
 
-// ---------------------------------------------------------------------------
-// send target resolution
-// ---------------------------------------------------------------------------
-
-/// Resolve where to send the message based on session scope and request flags.
-fn resolve_send_target(
-    session: &Session,
-    req: &FinalOutputRequest,
-) -> Result<(String, Option<String>, bool)> {
-    // Override chat_id
-    let chat_id = req
-        .chat_id
-        .as_deref()
-        .filter(|v| !v.trim().is_empty())
-        .map(|v| v.trim().to_string())
-        .unwrap_or_else(|| session.chat_id.clone());
-
-    // --into <message_id>: send into a specific thread
-    if let Some(ref into_id) = req.into {
-        let into_id = into_id.trim().to_string();
-        if into_id.is_empty() {
-            anyhow::bail!("--into requires a non-empty message_id");
-        }
-        return Ok((chat_id, Some(into_id), true));
-    }
-
-    // --top-level: always send as a chat message (not a reply)
-    if req.top_level {
-        return Ok((chat_id, None, false));
-    }
-
-    // Resolve based on session scope
-    match session.scope {
-        SessionScope::Thread => {
-            if session.root_message_id.is_empty() {
-                // No root to reply to; send as chat message
-                Ok((chat_id, None, false))
-            } else {
-                Ok((chat_id, Some(session.root_message_id.clone()), true))
-            }
-        }
-        SessionScope::Chat => {
-            // Quote chain only in chat scope, and only when not explicitly disabled
-            let quote_target = if req.no_quote {
-                None
-            } else if let Some(ref explicit_quote) = req.quote {
-                Some(explicit_quote.trim().to_string())
-            } else {
-                session
-                    .quote_target_id
-                    .as_deref()
-                    .filter(|v| !v.trim().is_empty())
-                    .map(|v| v.trim().to_string())
-            };
-
-            match quote_target {
-                Some(ref target_msg_id) if !target_msg_id.is_empty() => {
-                    Ok((chat_id, Some(target_msg_id.clone()), false))
-                }
-                _ => Ok((chat_id, None, false)),
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// reply card fallback
-// ---------------------------------------------------------------------------
-
-/// Reply with an interactive card to a target message, falling back to plain
-/// text when the target was withdrawn.
-pub(crate) async fn reply_card_or_fallback_plain_on_withdrawn(
-    state: &AppState,
-    bot: &BotConfig,
-    chat_id: &str,
-    message_id: &str,
-    card_json: &str,
-    plain_content: &str,
-    reply_in_thread: bool,
-) -> Result<()> {
-    match lark_reply_card_with_opts(state, bot, message_id, card_json, reply_in_thread).await {
-        Ok(_) => Ok(()),
-        Err(err) if should_fallback_to_plain_on_withdrawn(&err) => {
-            warn!(
-                "reply card target message withdrawn, falling back to plain chat message: {}",
-                err
-            );
-            lark_send_chat_message(state, bot, chat_id, plain_content)
-                .await
-                .map(|_| ())
-        }
-        Err(err) => Err(err),
-    }
-}
-
 /// Pure predicate: should a reply-card error trigger fallback to plain text?
 pub(crate) fn should_fallback_to_plain_on_withdrawn(err: &anyhow::Error) -> bool {
     is_lark_message_withdrawn_error(err)
@@ -493,10 +403,8 @@ pub(crate) async fn handle_final_output_request(
     state: &AppState,
     session_id: &str,
     req: FinalOutputRequest,
-) -> Result<()> {
-    // Captured up front (not after delivery) so a new turn starting mid-send
-    // cannot be marked as answered by a send that belongs to the prior turn.
-    let answered_turn_id = current_turn_id_for_explicit_send(state, session_id).await;
+) -> Result<SendResponse> {
+    let publication_id = publication_id_for_request(&req)?;
     // ---- reject unsupported voice early ----
     if req.voice {
         anyhow::bail!(
@@ -538,9 +446,21 @@ pub(crate) async fn handle_final_output_request(
         && !req.top_level
         && !req.no_quote
         && !req.voice
-        && req.attention.is_none();
+        && req.attention.is_none()
+        && req.turn_id.is_none()
+        && req.turn_context.is_none()
+        && req.turn_context_file.is_none()
+        && req.response_kind.is_none();
     if is_legacy_request {
-        return deliver_final_output_once(state, session_id, &req.content, None, None, None).await;
+        deliver_final_output_once(state, session_id, &req.content, None, None, None).await?;
+        return Ok(SendResponse {
+            publication_id,
+            turn_id: None,
+            status: "accepted".to_string(),
+            source: SendSource::LegacyUnbound,
+            message_ids: Vec::new(),
+            attachment_errors: Vec::new(),
+        });
     }
 
     if mention_count == 0 {
@@ -572,20 +492,38 @@ pub(crate) async fn handle_final_output_request(
         // session id (e.g. an inherited foreign BEAM_SESSION_ID).
         anyhow::bail!("session is closed: {}", session_id);
     }
-    if session.lark_app_id == "local" {
-        return Ok(()); // no-op for local sessions
+    // ---- resolve reliable send context (explicit turn before legacy session) ----
+    let context = resolve_send_context(state, session_id, &session, &req).await?;
+    if context.lark_app_id == "local" {
+        return Ok(SendResponse {
+            publication_id,
+            turn_id: context.turn_id,
+            status: "noop".to_string(),
+            source: context.source,
+            message_ids: Vec::new(),
+            attachment_errors: Vec::new(),
+        });
     }
+
+    // Captured up front (not after delivery) so a new turn starting mid-send
+    // cannot be marked as answered by a send that belongs to the prior turn.
+    // Explicit sends answer their named turn; the legacy path keeps the old
+    // current-turn snapshot behavior.
+    let answered_turn_id = match context.turn_id.clone() {
+        Some(turn_id) => Some(turn_id),
+        None => current_turn_id_for_explicit_send(state, session_id).await,
+    };
     let bot = state
         .bots
-        .get(&session.lark_app_id)
+        .get(&context.lark_app_id)
         .cloned()
-        .with_context(|| format!("bot not registered: {}", session.lark_app_id))?;
+        .with_context(|| format!("bot not registered: {}", context.lark_app_id))?;
 
     // ---- resolve mention targets to open_ids ----
     let mut mention_open_ids: Vec<String> = Vec::new();
 
     if req.mention_back {
-        let target = resolve_mention_back_target(&session)?;
+        let target = resolve_mention_back_target_from(&context)?;
         mention_open_ids.push(target);
     }
 
@@ -608,8 +546,8 @@ pub(crate) async fn handle_final_output_request(
         req.content.clone()
     } else {
         let observed_bots =
-            load_observed_bots_for_chat(&state.paths, &session.lark_app_id, &session.chat_id);
-        let self_open_id = load_self_bot_open_id_for_app(&state.paths, &session.lark_app_id);
+            load_observed_bots_for_chat(&state.paths, &context.lark_app_id, &context.chat_id);
+        let self_open_id = load_self_bot_open_id_for_app(&state.paths, &context.lark_app_id);
         let body = auto_inject_bot_mentions(&req.content, &observed_bots, self_open_id.as_deref());
 
         if mention_open_ids.is_empty() {
@@ -624,13 +562,18 @@ pub(crate) async fn handle_final_output_request(
     };
 
     // ---- determine send target ----
-    let (target_chat_id, target_message_id, reply_in_thread) = resolve_send_target(&session, &req)?;
+    let (target_chat_id, target_message_id, reply_in_thread) = resolve_send_target(&context, &req)?;
 
     // ---- footer recipient: only when NOT --no-mention and owner is a real user ----
     let footer_recipient = if req.no_mention {
         None
     } else {
-        final_output_footer_recipient_open_id(&state.paths, &session)
+        final_output_footer_recipient_for(
+            &state.paths,
+            &context.lark_app_id,
+            context.sender_open_id.as_deref(),
+            context.owner_fallback_open_id.as_deref(),
+        )
     };
 
     // ---- upload images to inline (partial failure is OK) ----
@@ -658,34 +601,46 @@ pub(crate) async fn handle_final_output_request(
         &image_keys,
     );
 
+    let mut message_ids: Vec<String> = Vec::new();
+    let final_kind = matches!(req.response_kind, None | Some(ResponseKind::Final));
+    let allow_pending_patch = final_kind && turn_allows_pending_patch(&context, &session);
+
     // ---- deliver main card ----
     if let Some(ref target_msg_id) = target_message_id {
-        // Check if there's a pending response card to patch
-        let pending_card_id = {
+        // Only a final send for the current turn may consume the pending
+        // response card. Progress/auxiliary and delayed other-turn finals must
+        // not patch someone else's card.
+        let pending_card_id = if allow_pending_patch {
             let sessions = state.sessions.lock().await;
             sessions
                 .get(session_id)
                 .and_then(super::pending::claim_pending_response_card)
+        } else {
+            None
         };
         if let Some(pending_card_id) = pending_card_id {
             // Patch existing pending card
-            if let Err(err) = lark_update_card(state, bot_ref, &pending_card_id, &card_json).await {
-                warn!("failed to patch pending card, falling back: {}", err);
-                // Fall back to reply; if target was withdrawn, degrade to plain text
-                reply_card_or_fallback_plain_on_withdrawn(
-                    state,
-                    bot_ref,
-                    &target_chat_id,
-                    target_msg_id,
-                    &card_json,
-                    &final_content,
-                    reply_in_thread,
-                )
-                .await?;
+            match lark_update_card(state, bot_ref, &pending_card_id, &card_json).await {
+                Ok(()) => message_ids.push(pending_card_id),
+                Err(err) => {
+                    warn!("failed to patch pending card, falling back: {}", err);
+                    // Fall back to reply; if target was withdrawn, degrade to plain text
+                    let message_id = reply_card_or_fallback_plain_on_withdrawn(
+                        state,
+                        bot_ref,
+                        &target_chat_id,
+                        target_msg_id,
+                        &card_json,
+                        &final_content,
+                        reply_in_thread,
+                    )
+                    .await?;
+                    message_ids.push(message_id);
+                }
             }
         } else {
             // Reply to the resolved message; if target was withdrawn, degrade to plain text
-            reply_card_or_fallback_plain_on_withdrawn(
+            let message_id = reply_card_or_fallback_plain_on_withdrawn(
                 state,
                 bot_ref,
                 &target_chat_id,
@@ -695,19 +650,26 @@ pub(crate) async fn handle_final_output_request(
                 reply_in_thread,
             )
             .await?;
+            message_ids.push(message_id);
         }
     } else {
         // Send to chat directly
-        let _ = lark_send_chat_message(state, bot_ref, &target_chat_id, &final_content).await?;
+        let message_id =
+            lark_send_chat_message(state, bot_ref, &target_chat_id, &final_content).await?;
+        message_ids.push(message_id);
     }
 
     // ---- send file attachments (partial failure is OK) ----
     for file_path in &req.files {
-        if let Err(err) =
-            super::attachments::send_lark_file_message(state, bot_ref, &target_chat_id, file_path)
-                .await
+        match super::attachments::send_lark_file_message(state, bot_ref, &target_chat_id, file_path)
+            .await
         {
-            attachment_errors.push(format!("file {}: {}", file_path, err));
+            Ok(message_id) => {
+                if !message_id.is_empty() {
+                    message_ids.push(message_id);
+                }
+            }
+            Err(err) => attachment_errors.push(format!("file {}: {}", file_path, err)),
         }
     }
 
@@ -723,25 +685,42 @@ pub(crate) async fn handle_final_output_request(
         super::attention::set_session_attention(state, session_id, kind, &req.content).await?;
     }
 
-    // Update session state. Passing the answered turn id marks this turn as
-    // answered explicitly, so the worker's final output for the same turn is
-    // skipped by turn-id dedupe even when its content differs from this send.
-    commit_delivered_final_output(state, session_id, &req.content, answered_turn_id.as_deref())
-        .await?;
+    // Only a final response owns final publication state. Progress/auxiliary
+    // are visible messages but must not mark the turn answered, occupy the
+    // final slot, or feed the legacy same-content suppression marker.
+    if final_kind {
+        // Passing the answered turn id marks this turn as answered explicitly,
+        // so the worker's final output for the same turn is skipped by turn-id
+        // dedupe even when its content differs from this send.
+        commit_delivered_final_output(state, session_id, &req.content, answered_turn_id.as_deref())
+            .await?;
 
-    // Record explicit-send timestamp so worker final-output dedupe can skip
-    {
-        let snapshot = {
-            let mut sessions = state.sessions.lock().await;
-            if let Some(session) = sessions.get_mut(session_id) {
-                session.last_explicit_send_at = Some(Utc::now());
-            }
-            sessions.clone()
-        };
-        let _ = persist_sessions(state, &snapshot).await;
+        // The 10-minute same-content suppression is a legacy-only compatibility
+        // branch; explicit turn sends rely on turn-id dedupe instead.
+        if req.response_kind.is_none() {
+            let snapshot = {
+                let mut sessions = state.sessions.lock().await;
+                if let Some(session) = sessions.get_mut(session_id) {
+                    session.last_explicit_send_at = Some(Utc::now());
+                }
+                sessions.clone()
+            };
+            let _ = persist_sessions(state, &snapshot).await;
+        }
     }
 
-    Ok(())
+    Ok(SendResponse {
+        publication_id,
+        turn_id: context.turn_id,
+        status: if attachment_errors.is_empty() {
+            "delivered".to_string()
+        } else {
+            "partial".to_string()
+        },
+        source: context.source,
+        message_ids,
+        attachment_errors,
+    })
 }
 
 // ---------------------------------------------------------------------------

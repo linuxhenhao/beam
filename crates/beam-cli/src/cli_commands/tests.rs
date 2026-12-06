@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Parse SendArgs from CLI-like args in tests without deriving Parser on SendArgs.
 /// Callers pass args as if run from the shell, e.g. `["beam", "send", "--mention-back", "hello"]`.
-fn parse_send_args<I, T>(args: I) -> Result<SendArgs, clap::Error>
+pub(super) fn parse_send_args<I, T>(args: I) -> Result<SendArgs, clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -39,7 +39,7 @@ where
     SendArgs::from_arg_matches(&matches).map_err(|e| e.format(&mut clap::Command::new("send")))
 }
 
-fn temp_root(label: &str) -> PathBuf {
+pub(super) fn temp_root(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time before unix epoch")

@@ -86,13 +86,13 @@ use beam_core::{
     CreateSessionRequest, CustomTrigger, DaemonOverview, DaemonRuntimeState, DaemonToWorker,
     DispatchState, DisplayMode, EventDraft, EventLog, EventWindowOpts, FinalOutputKind,
     FinalOutputRequest, InitConfig, PendingResponseCardState, RestartSessionRequest,
-    ResumeSessionRequest, RunChatBinding, RunStatus, ScreenStatus, Session, SessionGroup,
-    SessionInputRequest, SessionLocateInfo, SessionScope, SessionStatus, SessionSummary,
-    TalkEvaluation, TermActionKey, TranscriptChoice, TuiPromptOption, TurnOrigin, TurnRecord,
-    TurnReplyContext, WaitResolution, WorkerEventEnvelope, WorkerToDaemon, WorkflowActor,
-    WorkflowOutputRef, can_operate, evaluate_talk, parse_workflow_definition, read_event_window,
-    read_run_events_pure, read_run_snapshot, resolve_custom_trigger, resolve_trigger_message,
-    scan_cold_workflow_runs, turn_records_for_session, write_turn_record,
+    ResumeSessionRequest, RunChatBinding, RunStatus, ScreenStatus, SendResponse, Session,
+    SessionGroup, SessionInputRequest, SessionLocateInfo, SessionScope, SessionStatus,
+    SessionSummary, TalkEvaluation, TermActionKey, TranscriptChoice, TuiPromptOption, TurnOrigin,
+    TurnRecord, TurnReplyContext, WaitResolution, WorkerEventEnvelope, WorkerToDaemon,
+    WorkflowActor, WorkflowOutputRef, can_operate, evaluate_talk, parse_workflow_definition,
+    read_event_window, read_run_events_pure, read_run_snapshot, resolve_custom_trigger,
+    resolve_trigger_message, scan_cold_workflow_runs, turn_records_for_session, write_turn_record,
 };
 use chrono::Utc;
 pub(crate) use connector_runtime::*;

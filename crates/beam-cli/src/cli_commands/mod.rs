@@ -177,7 +177,15 @@ pub(crate) async fn run(command: Command) -> Result<()> {
                 }
                 Command::Send(args) => {
                     let req = build_send_request(args)?;
-                    let session_id = discover_session_id(&paths)?;
+                    // An immutable turn context carries its own session id, so a
+                    // delayed tool does not depend on an inherited/stale
+                    // BEAM_SESSION_ID. A bare --turn-id still needs discovery to
+                    // build the route, and the daemon validates the turn belongs
+                    // to that session.
+                    let session_id = match req.turn_context.as_ref() {
+                        Some(context) => context.session_id.clone(),
+                        None => discover_session_id(&paths)?,
+                    };
                     let api = api_client(&paths).await?;
                     let base = api.base();
                     let resp = api
@@ -185,10 +193,24 @@ pub(crate) async fn run(command: Command) -> Result<()> {
                         .json(&req)
                         .send()
                         .await?;
-                    if !resp.status().is_success() {
-                        bail!("{}", resp.text().await.unwrap_or_default());
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        bail!("{}", body);
                     }
-                    println!("final output accepted");
+                    match serde_json::from_str::<beam_core::SendResponse>(&body) {
+                        Ok(out) => {
+                            let turn = out.turn_id.as_deref().unwrap_or("-");
+                            println!(
+                                "send {} (turn={}, source={}, publication={})",
+                                out.status,
+                                turn,
+                                out.source.as_str(),
+                                out.publication_id
+                            );
+                        }
+                        Err(_) => println!("final output accepted"),
+                    }
                 }
                 Command::History(args) => {
                     let session_id = resolve_cli_session_id(&paths, args.session_id)?;

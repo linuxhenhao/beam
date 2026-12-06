@@ -41,8 +41,9 @@ pub const DEFAULT_TERMINAL_ROWS: u16 = 50;
 pub use api::{
     ApiHealth, AttemptResumeEndResponse, AttemptResumeRequest, AttemptResumeStartResponse,
     AttentionRequest, BotSummary, CreateSessionRequest, DaemonOverview, DaemonRuntimeState,
-    FinalOutputRequest, MentionTarget, RestartSessionRequest, ResumeSessionRequest, SessionGroup,
-    SessionInputRequest, SessionLocateInfo, SessionSummary, TerminalInfo,
+    FinalOutputRequest, MentionTarget, ResponseKind, RestartSessionRequest, ResumeSessionRequest,
+    SendResponse, SendSource, SessionGroup, SessionInputRequest, SessionLocateInfo, SessionSummary,
+    TerminalInfo,
 };
 pub use ask::{AskOption, AskQuestion, AskRequest, AskResult, legacy_selected};
 pub use backend_kind::BackendKind;
@@ -73,7 +74,8 @@ pub use session::{
 };
 pub use triggers::{custom_trigger_rest, resolve_custom_trigger, resolve_trigger_message};
 pub use turn::{
-    DispatchState, TranscriptBinding, TurnExecutionState, TurnOrigin, TurnRecord, TurnReplyContext,
+    DispatchState, TranscriptBinding, TurnContext, TurnExecutionState, TurnOrigin, TurnRecord,
+    TurnReplyContext,
 };
 pub use turn_store::{
     read_turn_record, turn_record_path, turn_records_for_session, write_turn_record,

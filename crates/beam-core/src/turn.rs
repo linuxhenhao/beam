@@ -124,6 +124,45 @@ impl TurnRecord {
     }
 }
 
+/// Immutable per-turn send context.
+///
+/// This is the shape accepted by `beam send --turn-context-file` and by the
+/// `turn_context` field of [`crate::FinalOutputRequest`]. It intentionally
+/// contains only identity plus the frozen reply context; the daemon still
+/// loads the authoritative [`TurnRecord`] before delivering.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnContext {
+    pub session_id: String,
+    pub turn_id: String,
+    pub reply: TurnReplyContext,
+}
+
+impl TurnContext {
+    pub fn from_record(record: &TurnRecord) -> Self {
+        Self {
+            session_id: record.session_id.clone(),
+            turn_id: record.turn_id.clone(),
+            reply: record.reply.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.session_id.trim().is_empty() {
+            anyhow::bail!("turn context session_id must not be empty");
+        }
+        if self.turn_id.trim().is_empty() {
+            anyhow::bail!("turn context turn_id must not be empty");
+        }
+        if self.reply.lark_app_id.trim().is_empty() {
+            anyhow::bail!("turn context reply.lark_app_id must not be empty");
+        }
+        if self.reply.chat_id.trim().is_empty() {
+            anyhow::bail!("turn context reply.chat_id must not be empty");
+        }
+        Ok(())
+    }
+}
+
 fn default_schema_version() -> u32 {
     1
 }

@@ -597,6 +597,18 @@ mod tests {
     }
 
     #[test]
+    fn unknown_slash_commands_still_pass_through_verbatim() {
+        assert_eq!(
+            classify_lark_text_action("/model gpt-5 --fast", true),
+            LarkTextAction::PassthroughInput("/model gpt-5 --fast".to_string())
+        );
+        assert_eq!(
+            classify_lark_text_action("/status", false),
+            LarkTextAction::PassthroughInput("/status".to_string())
+        );
+    }
+
+    #[test]
     fn parse_lark_card_action_extracts_resume_payload() {
         let payload = serde_json::json!({
             "operator": { "open_id": "ou_user" },

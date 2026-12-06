@@ -406,9 +406,9 @@ pub(crate) async fn final_output(
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<String>,
     Json(req): Json<FinalOutputRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<(StatusCode, Json<SendResponse>), (StatusCode, String)> {
     match handle_final_output_request(&state, &session_id, req).await {
-        Ok(()) => Ok(StatusCode::ACCEPTED),
+        Ok(response) => Ok((StatusCode::ACCEPTED, Json(response))),
         Err(err) => Err((StatusCode::BAD_REQUEST, err.to_string())),
     }
 }

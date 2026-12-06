@@ -209,7 +209,7 @@ pub(super) async fn send_lark_file_message(
     bot: &BotConfig,
     chat_id: &str,
     file_path: &str,
-) -> Result<()> {
+) -> Result<String> {
     let data = tokio::fs::read(file_path)
         .await
         .with_context(|| format!("failed to read file: {}", file_path))?;
@@ -270,5 +270,10 @@ pub(super) async fn send_lark_file_message(
     if !status.is_success() {
         anyhow::bail!("lark file send failed: {}", payload);
     }
-    Ok(())
+    let value: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+    Ok(value
+        .pointer("/data/message_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_default())
 }

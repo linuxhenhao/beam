@@ -7,6 +7,7 @@ pub(crate) mod attention;
 pub(crate) mod delivery;
 pub(crate) mod pending;
 pub(crate) mod retry;
+pub(crate) mod send_request;
 
 // Some re-exports appear unused in lib builds but are consumed by test builds
 // and by `lib.rs`'s glob re-export of `final_output::*`.
@@ -20,6 +21,7 @@ pub(crate) use delivery::*;
 pub(crate) use pending::*;
 #[allow(unused_imports)]
 pub(crate) use retry::*;
+pub(crate) use send_request::*;
 
 /// Bring crate-level items into final_output's namespace so that the test
 /// module (which does `use super::*;`) can access helpers like
@@ -32,5 +34,7 @@ use crate::*;
 mod tests_attachments_retry;
 #[cfg(test)]
 mod tests_delivery;
+#[cfg(test)]
+mod tests_send_request;
 #[cfg(test)]
 mod tests_support_attention;
