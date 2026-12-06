@@ -41,6 +41,7 @@ mod terminal_auth;
 mod terminal_proxy;
 pub mod test_hooks;
 mod trigger_log;
+mod turn_runtime;
 mod utils;
 mod webhook_key;
 mod webhook_lifecycle;
@@ -83,14 +84,15 @@ use beam_core::{
     AdoptedFrom, AgentAttention, ApiHealth, AttemptResumeRequest, AttentionRequest, BackendKind,
     BeamPaths, BotConfig, BotSummary, ChatMode, CliUsageLimitState, ColdWorkflowRun, Config,
     CreateSessionRequest, CustomTrigger, DaemonOverview, DaemonRuntimeState, DaemonToWorker,
-    DisplayMode, EventDraft, EventLog, EventWindowOpts, FinalOutputKind, FinalOutputRequest,
-    InitConfig, PendingResponseCardState, RestartSessionRequest, ResumeSessionRequest,
-    RunChatBinding, RunStatus, ScreenStatus, Session, SessionGroup, SessionInputRequest,
-    SessionLocateInfo, SessionScope, SessionStatus, SessionSummary, TalkEvaluation, TermActionKey,
-    TranscriptChoice, TuiPromptOption, WaitResolution, WorkerEventEnvelope, WorkerToDaemon,
-    WorkflowActor, WorkflowOutputRef, can_operate, evaluate_talk, parse_workflow_definition,
-    read_event_window, read_run_events_pure, read_run_snapshot, resolve_custom_trigger,
-    resolve_trigger_message, scan_cold_workflow_runs,
+    DispatchState, DisplayMode, EventDraft, EventLog, EventWindowOpts, FinalOutputKind,
+    FinalOutputRequest, InitConfig, PendingResponseCardState, RestartSessionRequest,
+    ResumeSessionRequest, RunChatBinding, RunStatus, ScreenStatus, Session, SessionGroup,
+    SessionInputRequest, SessionLocateInfo, SessionScope, SessionStatus, SessionSummary,
+    TalkEvaluation, TermActionKey, TranscriptChoice, TuiPromptOption, TurnOrigin, TurnRecord,
+    TurnReplyContext, WaitResolution, WorkerEventEnvelope, WorkerToDaemon, WorkflowActor,
+    WorkflowOutputRef, can_operate, evaluate_talk, parse_workflow_definition, read_event_window,
+    read_run_events_pure, read_run_snapshot, resolve_custom_trigger, resolve_trigger_message,
+    scan_cold_workflow_runs, turn_records_for_session, write_turn_record,
 };
 use chrono::Utc;
 pub(crate) use connector_runtime::*;
@@ -257,6 +259,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         external_host: std::sync::Arc::new(tokio::sync::RwLock::new(external_host)),
     };
 
+    turn_runtime::recover_turns(&state).await;
     refresh_external_host(&state, true).await?;
     spawn_external_host_watcher(state.clone());
     spawn_api_token_rotator(state.clone());

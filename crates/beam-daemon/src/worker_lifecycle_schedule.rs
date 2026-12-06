@@ -105,11 +105,27 @@ pub(crate) async fn execute_schedule_task(
     spawn_worker(state.clone(), session.clone(), init).await?;
 
     // Send the schedule prompt as input
+    let turn_id = Uuid::new_v4().to_string();
+    let turn = beam_core::TurnRecord::new(
+        session.session_id.clone(),
+        turn_id.clone(),
+        beam_core::TurnOrigin::Schedule,
+        crate::turn_runtime::turn_reply_context(
+            &session,
+            session.quote_target_id.clone(),
+            session.quote_target_sender_open_id.clone(),
+            session.chat_type.clone(),
+        ),
+    );
+    crate::turn_runtime::persist_turn(state, &turn).await?;
+    crate::turn_runtime::project_input_turn(state, &session_id, &turn, prompt).await?;
     let msg = DaemonToWorker::Message {
         content: prompt.to_string(),
-        turn_id: Uuid::new_v4().to_string(),
+        turn_id,
     };
     send_worker_message(&state.workers, &session_id, &msg).await?;
+    crate::turn_runtime::mark_turn_dispatch(state, turn, beam_core::DispatchState::Submitted)
+        .await?;
 
     Ok(())
 }

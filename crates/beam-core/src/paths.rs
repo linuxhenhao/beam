@@ -212,4 +212,31 @@ impl BeamPaths {
     pub fn recent_dirs_json(&self) -> PathBuf {
         self.state_dir().join("recent-dirs.json")
     }
+
+    pub fn turns_dir(&self) -> PathBuf {
+        self.state_dir().join("turns")
+    }
+
+    /// Directory for one session's turn records. Unsafe id characters are
+    /// percent-encoded so a caller-supplied id cannot escape `turns/`.
+    pub fn session_turns_dir(&self, session_id: &str) -> PathBuf {
+        self.turns_dir().join(encode_id_segment(session_id))
+    }
+
+    pub fn turn_record_json(&self, session_id: &str, turn_id: &str) -> PathBuf {
+        self.session_turns_dir(session_id)
+            .join(format!("{}.json", encode_id_segment(turn_id)))
+    }
+}
+
+fn encode_id_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }

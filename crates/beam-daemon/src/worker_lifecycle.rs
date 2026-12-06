@@ -11,8 +11,27 @@ pub(crate) async fn spawn_worker(
     init: InitConfig,
 ) -> Result<()> {
     let mut init = init;
+    let prompt_turn = if let Some(turn_id) = init.prompt_turn_id.clone()
+        && !init.prompt.trim().is_empty()
+    {
+        Some(
+            crate::turn_runtime::begin_prompt_turn(
+                &state,
+                &session,
+                &turn_id,
+                beam_core::TurnOrigin::InitialPrompt,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let generation = reserve_worker_generation(&state, &session.session_id).await?;
     init.worker_generation = generation;
+    if let Some(mut turn) = prompt_turn {
+        turn.input_generation = generation;
+        crate::turn_runtime::persist_turn(&state, &turn).await?;
+    }
 
     // Herdr is fail-closed: probe before every herdr worker spawn.
     if init.backend_kind == BackendKind::Herdr
@@ -62,6 +81,9 @@ pub(crate) async fn spawn_worker(
                 // delivered a second time.
                 if let Some(turn_id) = init.prompt_turn_id.clone() {
                     entry.current_turn_id = Some(turn_id);
+                    if !init.prompt.is_empty() {
+                        entry.last_cli_input = Some(init.prompt.clone());
+                    }
                 }
             }
             sessions.clone()

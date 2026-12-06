@@ -14,6 +14,8 @@ pub mod schedule_parser;
 pub mod schedule_store;
 pub mod session;
 pub mod triggers;
+pub mod turn;
+pub mod turn_store;
 pub mod workflow;
 pub mod workflow_actions;
 pub mod workflow_binding;
@@ -70,6 +72,12 @@ pub use session::{
     SessionStatus,
 };
 pub use triggers::{custom_trigger_rest, resolve_custom_trigger, resolve_trigger_message};
+pub use turn::{
+    DispatchState, TranscriptBinding, TurnExecutionState, TurnOrigin, TurnRecord, TurnReplyContext,
+};
+pub use turn_store::{
+    read_turn_record, turn_record_path, turn_records_for_session, write_turn_record,
+};
 pub use workflow::{EventDraft, EventLog, WorkflowActor, WorkflowEventEnvelope};
 pub use workflow_actions::{
     CompleteActivityCancelInput, CompleteNodeCancelInput, CompleteRunCancelInput, CreateWaitInput,
