@@ -20,7 +20,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 async-trait.workspace = true
-beam-core = { path = "../beam-core", version = "0.12.1" }
+beam-core = { path = "../beam-core", version = "0.13.0" }
 clap.workspace = true
 chrono.workspace = true
 reqwest.workspace = true
@@ -47,4 +47,4 @@ url.workspace = true
 netwatcher = { version = "0.7.1", features = ["tokio"] }
 
 [dev-dependencies]
-beam-core = { path = "../beam-core", version = "0.12.1", features = ["test-hooks"] }
+beam-core = { path = "../beam-core", version = "0.13.0", features = ["test-hooks"] }

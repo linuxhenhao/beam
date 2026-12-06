@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/linuxhenhao/beam/compare/beam-daemon-v0.12.1...beam-daemon-v0.13.0) - 2026-12-06
+
+### Added
+
+- *(schedule)* UTC 周期 Cron
+- *(send)* 显式 turn 与响应类型
+- *(turn)* 不可变 turn 上下文与恢复投影
+
+### Fixed
+
+- *(schedule)* claimed runs 与终态结算
+- *(schedule)* 统一 CLI/HTTP 持久化
+- *(delivery)* 每 turn 发布账本与检查点恢复
+- *(adapter)* 输入到输出的来源归因
+- *(runtime)* 有序持久化与 worker generation fencing
+
+### Other
+
+- *(schedule)* 移除历史 schedule 兼容
+- *(compat)* 移除运行时与发送兼容层
+
 ## [0.12.1](https://github.com/linuxhenhao/beam/compare/beam-daemon-v0.12.0...beam-daemon-v0.12.1) - 2026-09-24
 
 ### Fixed

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/linuxhenhao/beam/compare/beam-worker-v0.12.1...beam-worker-v0.13.0) - 2026-12-06
+
+### Added
+
+- *(adapter)* 扩展全部 CLI 的 turn 归因
+
+### Fixed
+
+- *(worker)* 对齐 Codex 提交确认与 turn 归因
+- *(adapter)* 恢复时跳过历史 transcript
+- *(adapter)* 输入到输出的来源归因
+- *(runtime)* 有序持久化与 worker generation fencing
+
+### Other
+
+- *(compat)* 移除运行时与发送兼容层
+
 ## [0.12.1](https://github.com/linuxhenhao/beam/compare/beam-worker-v0.12.0...beam-worker-v0.12.1) - 2026-09-24
 
 ### Fixed
