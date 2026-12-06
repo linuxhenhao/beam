@@ -219,6 +219,7 @@ pub(crate) async fn create_session_internal(
         tui_toggled_indices: Vec::new(),
         pending_response_card_id: None,
         pending_response_card_state: None,
+        pending_response_card_turn_id: None,
         last_patched_response_card_id: None,
         terminal_url: None,
         last_final_output_turn_id: None,

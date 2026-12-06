@@ -432,8 +432,17 @@ fn only_the_current_explicit_turn_may_patch_a_pending_card() {
     let record = turn_record("sess-pending", "turn-A", "chat-A", "om_A", "ou_A_sender");
     let context = ResolvedSendContext::from_turn(&record);
     let mut session = make_session("sess-pending");
+    session.pending_response_card_id = Some("om_pending".to_string());
+    session.pending_response_card_state = Some(PendingResponseCardState::Open);
+    session.pending_response_card_turn_id = Some("turn-A".to_string());
     session.current_turn_id = Some("turn-B".to_string());
+    assert!(
+        turn_allows_pending_patch(&context, &session),
+        "the card belongs to turn A even though B is current"
+    );
+    session.pending_response_card_turn_id = Some("turn-B".to_string());
     assert!(!turn_allows_pending_patch(&context, &session));
+    session.pending_response_card_turn_id = None;
     session.current_turn_id = Some("turn-A".to_string());
     assert!(turn_allows_pending_patch(&context, &session));
 }

@@ -227,6 +227,28 @@ impl BeamPaths {
         self.session_turns_dir(session_id)
             .join(format!("{}.json", encode_id_segment(turn_id)))
     }
+
+    /// Directory for per-turn final publication ledgers, keyed by session.
+    pub fn turn_deliveries_dir(&self) -> PathBuf {
+        self.state_dir().join("turn-deliveries")
+    }
+
+    /// Directory for one session's turn delivery ledgers. Unsafe id characters
+    /// are percent-encoded so a caller-supplied id cannot escape the root.
+    pub fn session_turn_deliveries_dir(&self, session_id: &str) -> PathBuf {
+        self.turn_deliveries_dir()
+            .join(encode_id_segment(session_id))
+    }
+
+    pub fn turn_delivery_json(&self, session_id: &str, turn_id: &str) -> PathBuf {
+        self.session_turn_deliveries_dir(session_id)
+            .join(format!("{}.json", encode_id_segment(turn_id)))
+    }
+
+    pub fn turn_delivery_lock(&self, session_id: &str, turn_id: &str) -> PathBuf {
+        self.session_turn_deliveries_dir(session_id)
+            .join(format!("{}.lock", encode_id_segment(turn_id)))
+    }
 }
 
 fn encode_id_segment(value: &str) -> String {

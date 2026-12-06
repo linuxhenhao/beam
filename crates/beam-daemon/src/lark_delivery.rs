@@ -766,6 +766,8 @@ mod tests {
             state: "patched".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             patched_at: Some("2026-01-01T00:00:01Z".to_string()),
+            turn_id: None,
+            publication_id: None,
         };
         assert!(should_treat_pending_card_as_patched_by_marker(
             Some("om_card"),

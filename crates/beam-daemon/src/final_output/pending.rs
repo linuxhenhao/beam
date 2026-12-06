@@ -8,6 +8,13 @@
 //! still valid at delivery time.
 
 use crate::*;
+use std::sync::OnceLock;
+use tokio::sync::Mutex as AsyncMutex;
+
+fn marker_update_mutex() -> &'static AsyncMutex<()> {
+    static MUTEX: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    MUTEX.get_or_init(|| AsyncMutex::new(()))
+}
 
 // ---------------------------------------------------------------------------
 // pending response patch marker file I/O
@@ -38,6 +45,21 @@ pub(crate) async fn write_pending_response_patch_marker(
     session_id: &str,
     card_id: &str,
 ) -> Result<()> {
+    write_pending_response_patch_marker_for(paths, session_id, card_id, None, None).await
+}
+
+/// Write a patch marker that names the turn and publication it belongs to.
+///
+/// A marker from a delayed final for another turn is evidence about that turn's
+/// card, not a licence to patch someone else's streaming card.
+pub(crate) async fn write_pending_response_patch_marker_for(
+    paths: &BeamPaths,
+    session_id: &str,
+    card_id: &str,
+    turn_id: Option<&str>,
+    publication_id: Option<&str>,
+) -> Result<()> {
+    let _guard = marker_update_mutex().lock().await;
     tokio::fs::create_dir_all(paths.pending_response_patches_dir()).await?;
     let path = paths.pending_response_patch_json(session_id);
     let tmp = path.with_extension("json.tmp");
@@ -47,6 +69,8 @@ pub(crate) async fn write_pending_response_patch_marker(
         state: "patching".to_string(),
         created_at: Utc::now().to_rfc3339(),
         patched_at: None,
+        turn_id: turn_id.map(str::to_string),
+        publication_id: publication_id.map(str::to_string),
     };
     tokio::fs::write(&tmp, serde_json::to_vec_pretty(&marker)?).await?;
     tokio::fs::rename(tmp, path).await?;
@@ -57,6 +81,7 @@ pub(crate) async fn mark_pending_response_patch_marker_patched(
     paths: &BeamPaths,
     session_id: &str,
 ) -> Result<()> {
+    let _guard = marker_update_mutex().lock().await;
     let Some(mut marker) = read_pending_response_patch_marker(paths, session_id).await? else {
         return Ok(());
     };
@@ -73,6 +98,7 @@ pub(crate) async fn clear_pending_response_patch_marker(
     paths: &BeamPaths,
     session_id: &str,
 ) -> Result<()> {
+    let _guard = marker_update_mutex().lock().await;
     let path = paths.pending_response_patch_json(session_id);
     match tokio::fs::remove_file(path).await {
         Ok(()) => Ok(()),
@@ -92,14 +118,25 @@ pub(crate) fn is_pending_response_card_open(session: &Session) -> bool {
 }
 
 pub(crate) fn start_pending_response_turn(session: &mut Session, message_id: String) {
+    let turn_id = session.current_turn_id.clone();
+    start_pending_response_turn_for(session, message_id, turn_id);
+}
+
+pub(crate) fn start_pending_response_turn_for(
+    session: &mut Session,
+    message_id: String,
+    turn_id: Option<String>,
+) {
     session.pending_response_card_id = Some(message_id);
     session.pending_response_card_state = Some(PendingResponseCardState::Open);
+    session.pending_response_card_turn_id = turn_id;
 }
 
 pub(crate) fn mark_pending_response_card_patched(session: &mut Session) {
     session.last_patched_response_card_id = session.pending_response_card_id.clone();
     session.pending_response_card_id = None;
     session.pending_response_card_state = Some(PendingResponseCardState::Patched);
+    session.pending_response_card_turn_id = None;
 }
 
 pub(crate) fn mark_pending_response_card_patched_if_current(
@@ -124,9 +161,32 @@ pub(crate) fn claim_pending_response_card(session: &Session) -> Option<String> {
     }
 }
 
+/// Claim the pending response card only when it belongs to `turn_id`.
+///
+/// Cards created before turn association was persisted have no turn id; they
+/// keep the legacy rule of belonging to the session's current turn so an
+/// explicit delayed turn cannot steal a newer streaming card.
+pub(crate) fn claim_pending_response_card_for_turn(
+    session: &Session,
+    turn_id: Option<&str>,
+) -> Option<String> {
+    let card_id = claim_pending_response_card(session)?;
+    match turn_id {
+        None => Some(card_id),
+        Some(turn_id) => {
+            let owner_matches = match session.pending_response_card_turn_id.as_deref() {
+                Some(owner) => owner == turn_id,
+                None => session.current_turn_id.as_deref() == Some(turn_id),
+            };
+            owner_matches.then_some(card_id)
+        }
+    }
+}
+
 pub(crate) fn clear_pending_response_tracking(session: &mut Session) {
     session.pending_response_card_id = None;
     session.pending_response_card_state = None;
+    session.pending_response_card_turn_id = None;
     session.last_patched_response_card_id = None;
 }
 

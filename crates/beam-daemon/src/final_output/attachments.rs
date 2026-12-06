@@ -116,6 +116,87 @@ pub(crate) fn build_final_output_card(
 }
 
 // ---------------------------------------------------------------------------
+// contextual reply card
+// ---------------------------------------------------------------------------
+
+pub(crate) fn build_contextual_reply_card(
+    title_zh: &str,
+    title_en: &str,
+    user_text: Option<&str>,
+    assistant_text: &str,
+    assistant_label_zh: &str,
+    assistant_label_en: &str,
+    recipient_open_id: Option<&str>,
+) -> String {
+    let mut elements = vec![serde_json::json!({
+        "tag": "markdown",
+        "text_size": "heading_2_v2",
+        "content": title_en,
+        "i18n_content": {
+            "zh_cn": title_zh,
+            "en_us": title_en,
+        },
+    })];
+    if let Some(user_text) = user_text {
+        elements.push(serde_json::json!({
+            "tag": "markdown",
+            "content": format!(
+                "**👤 You**\n\n> {}",
+                if user_text.trim().is_empty() { "(empty)" } else { user_text.trim() }
+            ),
+            "i18n_content": {
+                "zh_cn": format!(
+                    "**👤 你**\n\n> {}",
+                    if user_text.trim().is_empty() { "(空)" } else { user_text.trim() }
+                ),
+                "en_us": format!(
+                    "**👤 You**\n\n> {}",
+                    if user_text.trim().is_empty() { "(empty)" } else { user_text.trim() }
+                ),
+            },
+        }));
+    }
+    elements.push(serde_json::json!({ "tag": "hr" }));
+    elements.push(serde_json::json!({
+        "tag": "markdown",
+        "content": format!("**🤖 {}**", assistant_label_en),
+        "i18n_content": {
+            "zh_cn": format!("**🤖 {}**", assistant_label_zh),
+            "en_us": format!("**🤖 {}**", assistant_label_en),
+        },
+    }));
+    elements.push(serde_json::json!({
+        "tag": "markdown",
+        "content": if assistant_text.trim().is_empty() { "*(empty)*" } else { assistant_text },
+        "i18n_content": {
+            "zh_cn": if assistant_text.trim().is_empty() { "*(空)*" } else { assistant_text },
+            "en_us": if assistant_text.trim().is_empty() { "*(empty)*" } else { assistant_text },
+        },
+    }));
+    if let Some(footer) = build_final_output_footer(recipient_open_id) {
+        elements.push(serde_json::json!({ "tag": "hr" }));
+        elements.push(serde_json::json!({
+            "tag": "markdown",
+            "text_size": "notation_small_v2",
+            "content": footer,
+            "i18n_content": {
+                "zh_cn": footer,
+                "en_us": footer,
+            },
+        }));
+    }
+    serde_json::json!({
+        "schema": "2.0",
+        "config": { "update_multi": true },
+        "body": {
+            "direction": "vertical",
+            "elements": elements,
+        }
+    })
+    .to_string()
+}
+
+// ---------------------------------------------------------------------------
 // MIME type guess
 // ---------------------------------------------------------------------------
 
@@ -210,6 +291,16 @@ pub(super) async fn send_lark_file_message(
     chat_id: &str,
     file_path: &str,
 ) -> Result<String> {
+    let file_key = upload_lark_file(state, bot, file_path).await?;
+    send_lark_file_by_key(state, bot, chat_id, &file_key).await
+}
+
+/// Upload a local file to Lark and return its `file_key`.
+pub(crate) async fn upload_lark_file(
+    state: &AppState,
+    bot: &BotConfig,
+    file_path: &str,
+) -> Result<String> {
     let data = tokio::fs::read(file_path)
         .await
         .with_context(|| format!("failed to read file: {}", file_path))?;
@@ -248,7 +339,17 @@ pub(super) async fn send_lark_file_message(
         .pointer("/data/file_key")
         .and_then(Value::as_str)
         .context("lark upload missing file_key")?;
+    Ok(file_key.to_string())
+}
 
+/// Send an already-uploaded Lark file as a file message in the given chat.
+pub(crate) async fn send_lark_file_by_key(
+    state: &AppState,
+    bot: &BotConfig,
+    chat_id: &str,
+    file_key: &str,
+) -> Result<String> {
+    let token = lark_tenant_token(state, bot).await?;
     // Send as file message
     let msg_body = serde_json::json!({ "file_key": file_key }).to_string();
     let resp = state

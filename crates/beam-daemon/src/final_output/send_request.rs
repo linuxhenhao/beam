@@ -335,12 +335,15 @@ pub(crate) fn resolve_send_target(
 }
 
 /// Only final sends may consume the pending response card, and an explicit
-/// turn may only do so while it is the session's current turn. This keeps a
-/// delayed A response from patching B's pending card.
+/// turn may only do so when the card belongs to that turn. This keeps a delayed
+/// A response from patching B's pending card while still allowing A's own card
+/// to be completed after B starts.
 pub(crate) fn turn_allows_pending_patch(context: &ResolvedSendContext, session: &Session) -> bool {
     match context.turn_id.as_deref() {
-        Some(turn_id) => session.current_turn_id.as_deref() == Some(turn_id),
-        None => true,
+        Some(turn_id) => {
+            super::pending::claim_pending_response_card_for_turn(session, Some(turn_id)).is_some()
+        }
+        None => super::pending::claim_pending_response_card(session).is_some(),
     }
 }
 

@@ -87,87 +87,6 @@ pub(crate) fn final_output_footer_recipient_for(
 }
 
 // ---------------------------------------------------------------------------
-// contextual reply card
-// ---------------------------------------------------------------------------
-
-pub(crate) fn build_contextual_reply_card(
-    title_zh: &str,
-    title_en: &str,
-    user_text: Option<&str>,
-    assistant_text: &str,
-    assistant_label_zh: &str,
-    assistant_label_en: &str,
-    recipient_open_id: Option<&str>,
-) -> String {
-    let mut elements = vec![serde_json::json!({
-        "tag": "markdown",
-        "text_size": "heading_2_v2",
-        "content": title_en,
-        "i18n_content": {
-            "zh_cn": title_zh,
-            "en_us": title_en,
-        },
-    })];
-    if let Some(user_text) = user_text {
-        elements.push(serde_json::json!({
-            "tag": "markdown",
-            "content": format!(
-                "**👤 You**\n\n> {}",
-                if user_text.trim().is_empty() { "(empty)" } else { user_text.trim() }
-            ),
-            "i18n_content": {
-                "zh_cn": format!(
-                    "**👤 你**\n\n> {}",
-                    if user_text.trim().is_empty() { "(空)" } else { user_text.trim() }
-                ),
-                "en_us": format!(
-                    "**👤 You**\n\n> {}",
-                    if user_text.trim().is_empty() { "(empty)" } else { user_text.trim() }
-                ),
-            },
-        }));
-    }
-    elements.push(serde_json::json!({ "tag": "hr" }));
-    elements.push(serde_json::json!({
-        "tag": "markdown",
-        "content": format!("**🤖 {}**", assistant_label_en),
-        "i18n_content": {
-            "zh_cn": format!("**🤖 {}**", assistant_label_zh),
-            "en_us": format!("**🤖 {}**", assistant_label_en),
-        },
-    }));
-    elements.push(serde_json::json!({
-        "tag": "markdown",
-        "content": if assistant_text.trim().is_empty() { "*(empty)*" } else { assistant_text },
-        "i18n_content": {
-            "zh_cn": if assistant_text.trim().is_empty() { "*(空)*" } else { assistant_text },
-            "en_us": if assistant_text.trim().is_empty() { "*(empty)*" } else { assistant_text },
-        },
-    }));
-    if let Some(footer) = super::attachments::build_final_output_footer(recipient_open_id) {
-        elements.push(serde_json::json!({ "tag": "hr" }));
-        elements.push(serde_json::json!({
-            "tag": "markdown",
-            "text_size": "notation_small_v2",
-            "content": footer,
-            "i18n_content": {
-                "zh_cn": footer,
-                "en_us": footer,
-            },
-        }));
-    }
-    serde_json::json!({
-        "schema": "2.0",
-        "config": { "update_multi": true },
-        "body": {
-            "direction": "vertical",
-            "elements": elements,
-        }
-    })
-    .to_string()
-}
-
-// ---------------------------------------------------------------------------
 // mention helpers
 // ---------------------------------------------------------------------------
 
@@ -576,6 +495,136 @@ pub(crate) async fn handle_final_output_request(
         )
     };
 
+    // Explicit turn sends use the durable per-turn publication ledger. The
+    // legacy unbound structured path below keeps its historical behavior.
+    if let Some(turn_id) = context.turn_id.clone() {
+        let response_kind = req.response_kind.unwrap_or(ResponseKind::Final);
+        let pending_card_id = if response_kind == ResponseKind::Final
+            && turn_allows_pending_patch(&context, &session)
+        {
+            let sessions = state.sessions.lock().await;
+            sessions.get(session_id).and_then(|session| {
+                super::pending::claim_pending_response_card_for_turn(
+                    session,
+                    Some(turn_id.as_str()),
+                )
+            })
+        } else {
+            None
+        };
+        let spec = super::ledger::PublicationSpec {
+            lark_app_id: context.lark_app_id.clone(),
+            publication_id: publication_id.clone(),
+            response_kind,
+            reply_context: super::ledger::turn_reply_context_from_send_context(&context),
+            content: final_content.clone(),
+            projection_content: req.content.clone(),
+            user_text: None,
+            kind: Some(FinalOutputKind::Bridge),
+            cli_label: session.cli_id.clone(),
+            footer_recipient: footer_recipient.clone(),
+            target: super::ledger::DeliveryTarget {
+                chat_id: target_chat_id.clone(),
+                target_message_id: target_message_id.clone(),
+                reply_in_thread,
+            },
+            pending_card_id: pending_card_id.clone(),
+            images: req.images.clone(),
+            files: req.files.clone(),
+            execution_output_ref: None,
+        };
+        let claim =
+            super::ledger::claim_publication(&state.paths, session_id, &turn_id, spec).await?;
+        let publication = match claim {
+            super::ledger::ClaimOutcome::New(publication)
+            | super::ledger::ClaimOutcome::Existing(publication) => publication,
+            super::ledger::ClaimOutcome::FinalSlotOccupied { publication_id } => {
+                anyhow::bail!(
+                    "turn {} already has a final publication ({}); \
+                     corrections and replacements need a separate contract",
+                    turn_id,
+                    publication_id
+                );
+            }
+        };
+        let effective_publication_id = publication.publication_id.clone();
+        let should_run = matches!(
+            publication.main.state,
+            super::ledger::DeliveryState::Prepared
+                | super::ledger::DeliveryState::RetryableFailure { .. }
+        );
+        let outcome = if should_run {
+            let render = |keys: &[String]| {
+                super::attachments::build_final_output_card_with_images(
+                    &final_content,
+                    footer_recipient.as_deref(),
+                    Some(FinalOutputKind::Bridge),
+                    None,
+                    session.cli_id.as_deref(),
+                    keys,
+                )
+            };
+            super::ledger_runner::run_publication(
+                state,
+                session_id,
+                &turn_id,
+                &effective_publication_id,
+                &bot,
+                &render,
+            )
+            .await?
+        } else {
+            super::ledger::DeliveryOutcome::from_publication(&publication)
+        };
+        if let Some(ref kind) = req.attention
+            && matches!(
+                outcome.status,
+                super::ledger::DeliveryStatus::Delivered | super::ledger::DeliveryStatus::Partial
+            )
+        {
+            super::attention::set_session_attention(state, session_id, kind, &req.content).await?;
+        }
+        return match outcome.status {
+            super::ledger::DeliveryStatus::Delivered | super::ledger::DeliveryStatus::Partial => {
+                Ok(SendResponse {
+                    publication_id: effective_publication_id,
+                    turn_id: Some(turn_id),
+                    status: if outcome.status == super::ledger::DeliveryStatus::Partial {
+                        "partial".to_string()
+                    } else {
+                        "delivered".to_string()
+                    },
+                    source: context.source,
+                    message_ids: outcome.message_ids,
+                    attachment_errors: outcome.attachment_errors,
+                })
+            }
+            super::ledger::DeliveryStatus::Skipped => Ok(SendResponse {
+                publication_id: effective_publication_id,
+                turn_id: Some(turn_id),
+                status: "noop".to_string(),
+                source: context.source,
+                message_ids: outcome.message_ids,
+                attachment_errors: outcome.attachment_errors,
+            }),
+            super::ledger::DeliveryStatus::Retryable
+            | super::ledger::DeliveryStatus::Unknown
+            | super::ledger::DeliveryStatus::Failed => anyhow::bail!(
+                "final publication {} for turn {} is {}: {}",
+                effective_publication_id,
+                turn_id,
+                match outcome.status {
+                    super::ledger::DeliveryStatus::Retryable => "retryable",
+                    super::ledger::DeliveryStatus::Unknown => "unknown",
+                    _ => "failed",
+                },
+                outcome
+                    .reason
+                    .unwrap_or_else(|| "provider did not confirm delivery".to_string())
+            ),
+        };
+    }
+
     // ---- upload images to inline (partial failure is OK) ----
     let bot_ref = &bot;
     let mut image_keys: Vec<String> = Vec::new();
@@ -749,6 +798,36 @@ pub(crate) async fn deliver_final_output_once(
     kind: Option<FinalOutputKind>,
     user_text: Option<&str>,
 ) -> Result<()> {
+    if let Some(turn_id) = turn_id.filter(|turn_id| !turn_id.is_empty()) {
+        let outcome = super::ledger_runner::deliver_worker_final_publication(
+            state, session_id, content, turn_id, kind, user_text,
+        )
+        .await?;
+        return match outcome.status {
+            super::ledger::DeliveryStatus::Delivered
+            | super::ledger::DeliveryStatus::Partial
+            | super::ledger::DeliveryStatus::Skipped => Ok(()),
+            // A retryable step may be resumed with the same durable claim.
+            super::ledger::DeliveryStatus::Retryable => anyhow::bail!(
+                "final output delivery for {} turn {} is retryable: {}",
+                session_id,
+                turn_id,
+                outcome.reason.unwrap_or_default()
+            ),
+            // Unknown/failed outcomes retain evidence; do not cause the retry
+            // loop to blindly resend a non-idempotent request.
+            super::ledger::DeliveryStatus::Unknown | super::ledger::DeliveryStatus::Failed => {
+                warn!(
+                    "final output delivery for {} turn {} stopped with {:?}: {}",
+                    session_id,
+                    turn_id,
+                    outcome.status,
+                    outcome.reason.unwrap_or_default()
+                );
+                Ok(())
+            }
+        };
+    }
     let (session, pending_card_id) = {
         let (session_snapshot, pending_card_id, sessions_snapshot) = {
             let mut sessions = state.sessions.lock().await;

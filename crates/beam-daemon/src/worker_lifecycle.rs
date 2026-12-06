@@ -459,6 +459,16 @@ pub(crate) async fn spawn_worker(
                     else {
                         continue;
                     };
+                    if let Ok(Some(publication)) =
+                        final_publication_for_turn(&state.paths, &session_id_for_task, &turn_id)
+                            .await
+                    {
+                        info!(
+                            "worker final for {} turn {} skipped: ledger already has final publication {}",
+                            session_id_for_task, turn_id, publication.publication_id
+                        );
+                        continue;
+                    }
                     {
                         let sessions_snapshot = {
                             let mut sessions = state.sessions.lock().await;

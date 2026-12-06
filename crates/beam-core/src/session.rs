@@ -149,6 +149,10 @@ pub struct Session {
     pub pending_response_card_id: Option<String>,
     #[serde(default)]
     pub pending_response_card_state: Option<PendingResponseCardState>,
+    /// Turn that owns the pending response card. A delayed final for another
+    /// turn must not patch it; `None` keeps the legacy current-turn rule.
+    #[serde(default)]
+    pub pending_response_card_turn_id: Option<String>,
     #[serde(default)]
     pub last_patched_response_card_id: Option<String>,
     #[serde(default)]

@@ -335,63 +335,8 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
             }
         }
     }
-    // Recover pending final output retries from before restart.
-    {
-        let markers = load_final_output_retry_markers(&state.paths);
-        if !markers.is_empty() {
-            let active_sessions: HashSet<String> = {
-                let sessions = state.sessions.lock().await;
-                sessions
-                    .values()
-                    .filter(|s| s.status == SessionStatus::Active)
-                    .map(|s| s.session_id.clone())
-                    .collect()
-            };
-            let mut recovered = 0usize;
-            let mut skipped = 0usize;
-            for marker in &markers {
-                if !active_sessions.contains(&marker.session_id) {
-                    skipped += 1;
-                    continue; // Session was closed during restart
-                }
-                // Check idempotency: resume only if this turn has NOT yet been delivered
-                let should_resume = {
-                    let sessions = state.sessions.lock().await;
-                    sessions
-                        .get(&marker.session_id)
-                        .map(|s| {
-                            marker.turn_id.as_deref().is_none_or(|tid| {
-                                // Resume if last_final_output_turn_id doesn't match this turn
-                                s.last_final_output_turn_id.as_deref() != Some(tid)
-                            })
-                        })
-                        .unwrap_or(false) // session not found → skip
-                };
-                if should_resume {
-                    info!(
-                        "final output retry: resuming delivery for session {} turn {:?} attempt {}",
-                        marker.session_id, marker.turn_id, marker.attempt
-                    );
-                    schedule_final_output_delivery(
-                        state.clone(),
-                        marker.session_id.clone(),
-                        marker.content.clone(),
-                        marker.turn_id.clone(),
-                        marker.kind,
-                        marker.user_text.clone(),
-                        marker.attempt,
-                    );
-                    recovered += 1;
-                } else {
-                    skipped += 1;
-                }
-            }
-            info!(
-                "final output retry: {} markers recovered, {} skipped (closed/duplicate)",
-                recovered, skipped
-            );
-        }
-    }
+    // Import pre-ledger retry markers and resume durable turn publications.
+    recover_final_output_deliveries(&state).await;
 
     let cold_scan_bots: Vec<String> = state.bots.keys().cloned().collect();
     for lark_app_id in &cold_scan_bots {
