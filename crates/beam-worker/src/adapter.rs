@@ -206,11 +206,24 @@ pub struct TranscriptCursor {
     offset: u64,
     pending_tail: String,
     emitted_final_text: Option<String>,
+    /// Optional lower bound; lines before it belong to a previous worker/CLI
+    /// run and are skipped. Unset for brand-new transcripts/tests.
+    start_boundary: Option<u64>,
 }
 
 impl TranscriptCursor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn start_boundary(&self) -> Option<u64> {
+        self.start_boundary
+    }
+
+    pub fn set_start_boundary(&mut self, boundary: u64) {
+        if self.start_boundary.is_none() {
+            self.start_boundary = Some(boundary);
+        }
     }
 
     /// Read complete lines appended since the last call. Resets offset, tail
@@ -235,7 +248,15 @@ impl TranscriptCursor {
         let drain = drain_jsonl_with_offsets(path, self.offset, &self.pending_tail)?;
         self.offset = drain.new_offset;
         self.pending_tail = drain.pending_tail;
-        Ok(drain.lines)
+        if let Some(boundary) = self.start_boundary {
+            Ok(drain
+                .lines
+                .into_iter()
+                .filter(|line| line.offset >= boundary)
+                .collect())
+        } else {
+            Ok(drain.lines)
+        }
     }
 
     /// Jump to an absolute byte offset and drop any partial tail (used when

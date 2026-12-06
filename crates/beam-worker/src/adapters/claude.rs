@@ -43,6 +43,7 @@ pub(crate) struct ClaudeState {
     cli_session_id: Option<String>,
     cursor: TranscriptCursor,
     adopt_mode: bool,
+    resume_mode: bool,
     adopt_restored_from_metadata: bool,
     adopt_preamble_emitted: bool,
     pending_inputs: VecDeque<PendingInputOccurrence>,
@@ -60,14 +61,22 @@ fn state_from_init(init: &InitConfig) -> ClaudeState {
         &init.working_dir,
         &data_dir,
     );
+    let resume_mode = init.resume || init.adopted_from.is_some();
+    let mut cursor = TranscriptCursor::new();
+    cursor.set_start_boundary(if resume_mode {
+        file_size(&session_jsonl)
+    } else {
+        0
+    });
     ClaudeState {
         data_dir,
         session_jsonl,
         cli_pid: None,
         cli_cwd: init.working_dir.clone(),
         cli_session_id: init.cli_session_id.clone(),
-        cursor: TranscriptCursor::new(),
+        cursor,
         adopt_mode: init.adopted_from.is_some(),
+        resume_mode,
         adopt_restored_from_metadata: init.adopt_restored_from_metadata,
         adopt_preamble_emitted: false,
         pending_inputs: VecDeque::new(),
@@ -141,6 +150,13 @@ impl Adapter for ClaudeState {
             });
         }
         let path = self.session_jsonl.clone();
+        if self.cursor.start_boundary().is_none() {
+            self.cursor.set_start_boundary(if self.resume_mode {
+                file_size(&path)
+            } else {
+                0
+            });
+        }
         let lines = self.cursor.drain_with_offsets(&path)?;
         let mut completed_outputs = Vec::new();
         for line in &lines {
@@ -257,6 +273,9 @@ impl ClaudeState {
     ) -> Result<SubmitResult> {
         refresh_claude_pid_state(self);
         let base_byte = file_size(&self.session_jsonl);
+        if self.cursor.start_boundary().is_none() {
+            self.cursor.set_start_boundary(base_byte);
+        }
         let lines: Vec<&str> = content.split('\n').collect();
         for (index, line) in lines.iter().enumerate() {
             if !line.is_empty() {
@@ -507,39 +526,6 @@ mod tests {
     }
 
     #[test]
-    fn emits_stable_assistant_text() {
-        let path = temp_path("claude.jsonl");
-        std::fs::write(
-            &path,
-            "{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ready\"}]}}\n",
-        )
-        .unwrap();
-        let mut state = ClaudeState {
-            data_dir: PathBuf::new(),
-            session_jsonl: path.clone(),
-            cli_pid: None,
-            cli_cwd: ".".to_string(),
-            cli_session_id: Some("sid".to_string()),
-            cursor: TranscriptCursor::new(),
-            adopt_mode: false,
-            adopt_restored_from_metadata: false,
-            adopt_preamble_emitted: false,
-            pending_inputs: VecDeque::new(),
-            active: None,
-            emitted_output_sources: HashSet::new(),
-        };
-        let first = state.poll().unwrap();
-        assert!(first.completed_outputs.is_empty());
-        assert!(!first.prompt_ready);
-        age_active_final(&mut state);
-        let second = state.poll().unwrap();
-        assert_eq!(second.completed_outputs.len(), 1);
-        assert_eq!(second.completed_outputs[0].content, "ready");
-        assert!(second.prompt_ready);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
     fn adopt_emits_preamble_once_and_absorbs_history() {
         let path = temp_path("claude-adopt.jsonl");
         std::fs::write(
@@ -558,6 +544,7 @@ mod tests {
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
             pending_inputs: VecDeque::new(),
@@ -595,6 +582,7 @@ mod tests {
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: true,
             pending_inputs: VecDeque::new(),
@@ -638,6 +626,7 @@ mod tests {
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: true,
             pending_inputs: VecDeque::new(),
@@ -677,6 +666,7 @@ mod tests {
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: true,
             pending_inputs: VecDeque::from([PendingInputOccurrence {
@@ -720,6 +710,7 @@ mod tests {
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: true,
             adopt_preamble_emitted: false,
             pending_inputs: VecDeque::new(),
@@ -746,6 +737,7 @@ mod tests {
             cli_session_id: Some("sid".to_string()),
             cursor: TranscriptCursor::new(),
             adopt_mode: false,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
             pending_inputs: VecDeque::new(),
@@ -860,6 +852,7 @@ mod tests {
             cli_session_id: None,
             cursor: TranscriptCursor::new(),
             adopt_mode: false,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
             pending_inputs: VecDeque::new(),
@@ -901,6 +894,7 @@ mod tests {
             cli_session_id: Some("orig-sid".to_string()),
             cursor: TranscriptCursor::new(),
             adopt_mode: false,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
             pending_inputs: VecDeque::new(),
@@ -968,6 +962,7 @@ mod tests {
             cli_session_id: None,
             cursor: TranscriptCursor::new(),
             adopt_mode: true,
+            resume_mode: false,
             adopt_restored_from_metadata: false,
             adopt_preamble_emitted: false,
             pending_inputs: VecDeque::new(),

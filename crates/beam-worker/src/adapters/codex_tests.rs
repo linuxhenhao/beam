@@ -4,8 +4,6 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::adapter::OutputAttribution;
-use beam_core::FinalOutputKind;
-
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("beam-codex-{}-{}", name, uuid::Uuid::new_v4()))
 }
@@ -278,6 +276,11 @@ async fn traex_write_input_still_reports_failure_without_a_history_entry() {
     let _ = std::fs::remove_dir_all(home);
 }
 
+/// First-prompt bootstrap: Enter clears the visible draft several seconds
+/// before codex appends the submit to `history.jsonl`. The worker must not
+/// report "did not accept the input" for that window, and the turn must still
+/// be registered for transcript attribution.
+
 #[tokio::test]
 async fn context_write_records_pending_occurrence_only_once() {
     let home = temp_path("traex-context-home");
@@ -311,6 +314,39 @@ async fn context_write_records_pending_occurrence_only_once() {
     assert!(submit.submitted);
     assert_eq!(state.pending_inputs.len(), 1);
     let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn managed_poll_skips_initial_context_user_event() {
+    // Codex records its AGENTS/environment bootstrap as a role=user message.
+    // Treating that as a turn queues an unattributed binding ahead of the real
+    // one, so the first final answer is bound to the bootstrap and dropped.
+    let path = temp_path("codex-initial-context.jsonl");
+    let mut state = managed_state(&path);
+    state.pending_inputs = VecDeque::from([pending("turn-real", "real ask", Some(0))]);
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions\\n\\n<environment_context>…\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"real ask\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"real answer\"}]}}\n",
+        ),
+    )
+    .unwrap();
+
+    let result = state.poll().unwrap();
+    assert_eq!(result.completed_outputs.len(), 1);
+    assert_eq!(result.completed_outputs[0].content, "real answer");
+    assert!(
+        matches!(
+            &result.completed_outputs[0].attribution,
+            OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-real"
+        ),
+        "first answer must bind to the real turn, not the bootstrap context: {:?}",
+        result.completed_outputs[0].attribution
+    );
+    assert!(state.active_bindings.is_empty());
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -362,6 +398,7 @@ fn emits_final_output_from_rollout() {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: false,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: false,
         pending_inputs: VecDeque::new(),
@@ -376,88 +413,6 @@ fn emits_final_output_from_rollout() {
         OutputAttribution::Unattributed { .. }
     ));
     assert!(result.prompt_ready);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn adopt_emits_preamble_once_and_absorbs_history() {
-    let path = temp_path("codex-adopt-rollout.jsonl");
-    std::fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"ask\"}]}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}}\n"
-            ),
-        )
-        .unwrap();
-    let mut state = CodexState {
-        label: "Codex",
-        home_dir: PathBuf::new(),
-        history_path: PathBuf::new(),
-        rollout_path: Some(path.clone()),
-        cli_pid: None,
-        cli_session_id: Some("sid".to_string()),
-        cursor: TranscriptCursor::new(),
-        adopt_mode: true,
-        adopt_restored_from_metadata: false,
-        adopt_preamble_emitted: false,
-        pending_inputs: VecDeque::new(),
-        active_bindings: VecDeque::new(),
-        emitted_output_sources: HashSet::new(),
-    };
-    let first = state.poll().unwrap();
-    assert_eq!(
-        first.adopt_preamble,
-        Some(("ask".to_string(), "answer".to_string()))
-    );
-    assert!(first.completed_outputs.is_empty());
-    let second = state.poll().unwrap();
-    assert!(second.adopt_preamble.is_none());
-    assert!(second.completed_outputs.is_empty());
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn adopt_emits_local_turn_when_user_text_is_not_from_daemon() {
-    let path = temp_path("codex-adopt-local-rollout.jsonl");
-    std::fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"local ask\"}]}}\n",
-                "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"local answer\"}]}}\n"
-            ),
-        )
-        .unwrap();
-    let mut state = CodexState {
-        label: "Codex",
-        home_dir: PathBuf::new(),
-        history_path: PathBuf::new(),
-        rollout_path: Some(path.clone()),
-        cli_pid: None,
-        cli_session_id: Some("sid".to_string()),
-        cursor: TranscriptCursor::new(),
-        adopt_mode: true,
-        adopt_restored_from_metadata: false,
-        adopt_preamble_emitted: true,
-        pending_inputs: VecDeque::new(),
-        active_bindings: VecDeque::new(),
-        emitted_output_sources: HashSet::new(),
-    };
-    let result = state.poll().unwrap();
-    assert_eq!(result.completed_outputs.len(), 1);
-    assert_eq!(result.completed_outputs[0].content, "local answer");
-    assert!(matches!(
-        &result.completed_outputs[0].attribution,
-        OutputAttribution::Local { .. }
-    ));
-    assert_eq!(
-        result.completed_outputs[0].kind,
-        Some(FinalOutputKind::LocalTurn)
-    );
-    assert_eq!(
-        result.completed_outputs[0].user_text.as_deref(),
-        Some("local ask")
-    );
     let _ = std::fs::remove_file(path);
 }
 
@@ -481,6 +436,7 @@ fn adopt_keeps_remote_turn_as_bridge_output() {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: true,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: true,
         pending_inputs: VecDeque::from([PendingInputOccurrence {
@@ -521,6 +477,7 @@ fn adopt_restored_absorbs_history_without_preamble() {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: true,
+        resume_mode: false,
         adopt_restored_from_metadata: true,
         adopt_preamble_emitted: false,
         pending_inputs: VecDeque::new(),
@@ -548,6 +505,7 @@ fn bridge_queue_final_answer_detection_across_turns() {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: false,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: false,
         pending_inputs: VecDeque::new(),
@@ -615,6 +573,7 @@ fn managed_state(path: &Path) -> CodexState {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: false,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: false,
         pending_inputs: VecDeque::new(),
@@ -626,6 +585,7 @@ fn managed_state(path: &Path) -> CodexState {
 fn adopt_state(path: &Path) -> CodexState {
     CodexState {
         adopt_mode: true,
+        resume_mode: false,
         adopt_preamble_emitted: true,
         ..managed_state(path)
     }
@@ -875,6 +835,7 @@ fn poll_with_rollout_resolved_by_pid_emits_preamble_without_cwd_fallback() {
         cli_session_id: Some("pid-resolved-sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: true,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: false,
         pending_inputs: VecDeque::new(),

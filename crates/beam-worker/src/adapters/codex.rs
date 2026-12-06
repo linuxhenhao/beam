@@ -101,6 +101,7 @@ pub(crate) struct CodexState {
     cli_session_id: Option<String>,
     cursor: TranscriptCursor,
     adopt_mode: bool,
+    resume_mode: bool,
     adopt_restored_from_metadata: bool,
     adopt_preamble_emitted: bool,
     pending_inputs: VecDeque<PendingInputOccurrence>,
@@ -146,6 +147,11 @@ fn create_state_with_paths(
     history_path: PathBuf,
     home_dir: PathBuf,
 ) -> CodexState {
+    let resume_mode = init.resume || init.adopted_from.is_some();
+    let mut cursor = TranscriptCursor::new();
+    if !resume_mode {
+        cursor.set_start_boundary(0);
+    }
     CodexState {
         label: beam_core::cli_specs::cli_spec(&init.cli_id)
             .map(|spec| spec.label)
@@ -155,8 +161,9 @@ fn create_state_with_paths(
         rollout_path: None,
         cli_pid: None,
         cli_session_id: init.cli_session_id.clone(),
-        cursor: TranscriptCursor::new(),
+        cursor,
         adopt_mode: init.adopted_from.is_some(),
+        resume_mode,
         adopt_restored_from_metadata: init.adopt_restored_from_metadata,
         adopt_preamble_emitted: false,
         pending_inputs: VecDeque::new(),
@@ -226,6 +233,13 @@ impl Adapter for CodexState {
         let Some(path) = self.rollout_path.clone() else {
             return Ok(result);
         };
+        if self.cursor.start_boundary().is_none() {
+            self.cursor.set_start_boundary(if self.resume_mode {
+                file_size(&path)
+            } else {
+                0
+            });
+        }
         if self.adopt_mode && !self.adopt_preamble_emitted {
             if !self.adopt_restored_from_metadata {
                 result.adopt_preamble = baseline_codex_adopt_preamble(&path)?;
@@ -267,9 +281,12 @@ impl Adapter for CodexState {
                         None if self.adopt_mode => TurnBinding::Local {
                             user_text: Some(text),
                         },
-                        None => TurnBinding::Unattributed {
-                            reason: "codex user event did not match a submitted turn".to_string(),
-                        },
+                        // A managed (non-adopt) session only receives input
+                        // through the daemon. Unmatched user events here are
+                        // codex's initial context (AGENTS/environment) or a
+                        // replayed transcript, not turns: binding a final
+                        // answer to them would drop the real answer.
+                        None => continue,
                     };
                     // Queued B input can appear before A's final answer, so
                     // keep occurrences in order and consume the oldest.
@@ -324,6 +341,11 @@ impl CodexState {
         context: Option<&TurnInputContext>,
     ) -> Result<SubmitResult> {
         let boundary = self.rollout_path.as_ref().map(|path| file_size(path));
+        if self.cursor.start_boundary().is_none()
+            && let Some(boundary) = boundary
+        {
+            self.cursor.set_start_boundary(boundary);
+        }
         // Soft gate: a missing composer only means "type blind", never "fail".
         // A cosmetic restyling of the TUI must not make the session unusable.
         let composer_ready = wait_for_codex_composer(backend).await;
@@ -719,3 +741,7 @@ fn codex_session_id_from_rollout_path(path: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "codex_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "codex_resume_tests.rs"]
+mod resume_tests;

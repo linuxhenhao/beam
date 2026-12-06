@@ -15,6 +15,7 @@ fn state_for(path: &Path, adopt: bool) -> ClaudeState {
         cli_session_id: Some("sid".to_string()),
         cursor: TranscriptCursor::new(),
         adopt_mode: adopt,
+        resume_mode: false,
         adopt_restored_from_metadata: false,
         adopt_preamble_emitted: true,
         pending_inputs: VecDeque::new(),
@@ -31,9 +32,79 @@ fn pending(turn_id: &str, text: &str) -> PendingInputOccurrence {
     }
 }
 
+#[test]
+fn resume_mode_skips_history_until_new_input() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!(
+        "beam-claude-resume-history-{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"old ask\"}]}}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"old answer\"}]}}\n"
+        ),
+    )
+    .unwrap();
+    let mut state = state_for(&path, false);
+    state.resume_mode = true;
+    assert!(state.poll().unwrap().completed_outputs.is_empty());
+
+    let boundary = crate::adapter::file_size(&path);
+    state.pending_inputs.push_back(PendingInputOccurrence {
+        turn_id: "turn-new".to_string(),
+        normalized_text: "new ask".to_string(),
+        boundary: Some(boundary),
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(
+        concat!(
+            "{\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"new ask\"}]}}\n",
+            "{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"new answer\"}]}}\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let _ = state.poll().unwrap();
+    age_active_final(&mut state);
+    let result = state.poll().unwrap();
+    assert_eq!(result.completed_outputs.len(), 1);
+    assert_eq!(result.completed_outputs[0].content, "new answer");
+    assert!(matches!(
+        &result.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-new"
+    ));
+    let _ = std::fs::remove_file(path);
+}
+
 fn age_active_final(state: &mut ClaudeState) {
     let active = state.active.as_mut().expect("active turn");
     active.pending_since = Some(Instant::now() - Duration::from_millis(1300));
+}
+
+#[test]
+fn emits_stable_assistant_text() {
+    let path =
+        std::env::temp_dir().join(format!("beam-claude-stable-{}.jsonl", uuid::Uuid::new_v4()));
+    std::fs::write(
+        &path,
+        "{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ready\"}]}}\n",
+    )
+    .unwrap();
+    let mut state = state_for(&path, false);
+    let first = state.poll().unwrap();
+    assert!(first.completed_outputs.is_empty());
+    assert!(!first.prompt_ready);
+    age_active_final(&mut state);
+    let second = state.poll().unwrap();
+    assert_eq!(second.completed_outputs.len(), 1);
+    assert_eq!(second.completed_outputs[0].content, "ready");
+    assert!(second.prompt_ready);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
