@@ -92,7 +92,7 @@ pub(crate) async fn set_session_attention(
         });
         sessions.clone()
     };
-    persist_sessions(&state.paths, &snapshot).await
+    persist_sessions(state, &snapshot).await
 }
 
 /// Clear agent attention from a session (called on user inbound message).

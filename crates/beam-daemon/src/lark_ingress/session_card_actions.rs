@@ -427,7 +427,7 @@ async fn handle_retry_last_task(
             let snapshot = sessions.clone();
             (updated, cli_input, snapshot)
         };
-        persist_sessions(&state.paths, &snapshot.2)
+        persist_sessions(state, &snapshot.2)
             .await
             .map_err(internal_error)?;
         (snapshot.0, snapshot.1)
@@ -486,7 +486,7 @@ async fn handle_toggle_display(
             let snapshot = sessions.clone();
             (updated, snapshot)
         };
-        persist_sessions(&state.paths, &snapshot.1)
+        persist_sessions(state, &snapshot.1)
             .await
             .map_err(internal_error)?;
         snapshot.0
@@ -760,7 +760,7 @@ async fn handle_tui_keys(
                 let snapshot = sessions.clone();
                 (updated, snapshot)
             };
-            persist_sessions(&state.paths, &snapshot.1)
+            persist_sessions(state, &snapshot.1)
                 .await
                 .map_err(internal_error)?;
             snapshot.0
@@ -821,7 +821,7 @@ async fn handle_tui_keys(
             }
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
@@ -919,7 +919,7 @@ async fn handle_tui_text_input_with_action(
         }
         (sessions.clone(), locale)
     };
-    persist_sessions(&state.paths, &snapshot)
+    persist_sessions(state, &snapshot)
         .await
         .map_err(internal_error)?;
     let card = serde_json::from_str::<Value>(&build_tui_prompt_resolved_card(

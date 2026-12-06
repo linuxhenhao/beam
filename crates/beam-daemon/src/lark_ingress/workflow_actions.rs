@@ -245,6 +245,7 @@ pub(crate) async fn start_workflow_attempt_resume(
         .unwrap_or_else(|| ".".to_string());
     let started_at = Utc::now().timestamp_millis().max(0) as u64;
     let session = Session {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -306,12 +307,13 @@ pub(crate) async fn start_workflow_attempt_resume(
             sessions.insert(session_id.clone(), session.clone());
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
 
     let init = InitConfig {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,

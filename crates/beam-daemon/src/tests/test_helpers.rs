@@ -324,6 +324,7 @@ pub(crate) fn test_decision_workflow() -> WorkflowDefinition {
 
 pub(crate) fn make_session(session_id: &str) -> Session {
     Session {
+        worker_generation: 0,
         session_id: session_id.to_string(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -415,6 +416,7 @@ pub(crate) fn make_state(paths: BeamPaths, bots: HashMap<String, BotConfig>) -> 
         paths,
         started_at: Utc::now(),
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        session_writer: Arc::new(Mutex::new(())),
         workers: Arc::new(Mutex::new(HashMap::new())),
         worker_health: Arc::new(Mutex::new(HashMap::new())),
         attempt_resumes: Arc::new(Mutex::new(HashMap::new())),

@@ -29,6 +29,7 @@ fn make_state(paths: &BeamPaths) -> crate::AppState {
         paths: paths.clone(),
         started_at: chrono::Utc::now(),
         sessions: std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        session_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         workers: std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         worker_health: std::sync::Arc::new(tokio::sync::Mutex::new(
             std::collections::HashMap::new(),

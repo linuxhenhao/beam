@@ -208,6 +208,7 @@ pub(crate) async fn adopt_herdr_pane(
         .unwrap_or_default();
 
     let session = Session {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Herdr,
         herdr_session: Some(state.config.herdr.session.clone()),
@@ -269,12 +270,13 @@ pub(crate) async fn adopt_herdr_pane(
             sessions.insert(session_id.clone(), session.clone());
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
 
     let init = InitConfig {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Herdr,
         herdr_session: Some(state.config.herdr.session.clone()),

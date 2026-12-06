@@ -19,6 +19,7 @@ pub(crate) async fn create_session(
 
     let session_id = Uuid::new_v4().to_string();
     let session = Session {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -80,7 +81,7 @@ pub(crate) async fn create_session(
             sessions.insert(session_id.clone(), session.clone());
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
@@ -90,6 +91,7 @@ pub(crate) async fn create_session(
 
     let prompt_turn_id = (!req.prompt.is_empty()).then(next_session_turn_id);
     let init = InitConfig {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,

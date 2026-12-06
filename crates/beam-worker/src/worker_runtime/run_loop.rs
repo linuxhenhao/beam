@@ -41,19 +41,8 @@ pub(crate) fn should_emit_cli_exit(consecutive_dead: &mut usize, alive: bool) ->
     *consecutive_dead >= CLI_DEAD_CONFIRM_ATTEMPTS
 }
 
-pub(crate) async fn send_message(
-    stdout: &Arc<Mutex<tokio::io::Stdout>>,
-    msg: &WorkerToDaemon,
-) -> Result<()> {
-    let mut out = stdout.lock().await;
-    out.write_all(serde_json::to_string(msg)?.as_bytes())
-        .await?;
-    out.write_all(b"\n").await?;
-    out.flush().await?;
-    Ok(())
-}
-
 pub async fn run(init: InitConfig) -> Result<()> {
+    set_worker_generation(init.worker_generation);
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
     let session_name = format!("beam-{}", &init.session_id[..8.min(init.session_id.len())]);
     let paths = BeamPaths::discover()?;

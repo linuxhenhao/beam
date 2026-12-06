@@ -213,6 +213,13 @@ pub struct Session {
     /// New/restart sessions with no input remain None.
     #[serde(default)]
     pub current_turn_id: Option<String>,
+    /// Monotonic worker generation. Incremented and persisted before a newly
+    /// spawned worker is accepted; every IPC event from that worker carries
+    /// this generation so events from a replaced worker cannot mutate the
+    /// replacement's state. Zero for sessions created before the field
+    /// existed.
+    #[serde(default)]
+    pub worker_generation: u64,
 }
 
 #[cfg(test)]
@@ -356,6 +363,25 @@ mod tests {
             session.current_turn_id.as_deref(),
             Some("turn-abc"),
             "new sessions should preserve current_turn_id"
+        );
+    }
+
+    #[test]
+    fn session_deser_old_data_without_worker_generation() {
+        let json = r#"{
+            "session_id": "test-sess-7",
+            "title": "test",
+            "chat_id": "chat-1",
+            "root_message_id": "root-1",
+            "scope": "thread",
+            "status": "active",
+            "created_at": "2025-01-01T00:00:00Z",
+            "lark_app_id": "app-1"
+        }"#;
+        let session: Session = serde_json::from_str(json).expect("should deserialize old session");
+        assert_eq!(
+            session.worker_generation, 0,
+            "old sessions default to generation zero"
         );
     }
 }

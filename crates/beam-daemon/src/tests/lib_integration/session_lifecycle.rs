@@ -75,6 +75,7 @@ async fn terminate_workflow_worker_process_exits_early_via_try_wait() {
             session_id.to_string(),
             WorkerHandle {
                 child,
+                generation: 0,
                 stdin: std::sync::Arc::new(tokio::sync::Mutex::new(stdin)),
             },
         );

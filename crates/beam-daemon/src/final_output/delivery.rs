@@ -468,7 +468,7 @@ pub(crate) async fn commit_delivered_final_output(
         }
         sessions.clone()
     };
-    persist_sessions(&state.paths, &snapshot).await
+    persist_sessions(state, &snapshot).await
 }
 
 // ---------------------------------------------------------------------------
@@ -738,7 +738,7 @@ pub(crate) async fn handle_final_output_request(
             }
             sessions.clone()
         };
-        let _ = persist_sessions(&state.paths, &snapshot).await;
+        let _ = persist_sessions(state, &snapshot).await;
     }
 
     Ok(())
@@ -779,7 +779,7 @@ pub(crate) async fn deliver_final_output_once(
             let pending_card_id = super::pending::claim_pending_response_card(session);
             (session.clone(), pending_card_id, sessions.clone())
         };
-        persist_sessions(&state.paths, &sessions_snapshot).await?;
+        persist_sessions(state, &sessions_snapshot).await?;
         (session_snapshot, pending_card_id)
     };
 
@@ -857,7 +857,7 @@ pub(crate) async fn deliver_final_output_once(
                         let sessions = state.sessions.lock().await;
                         sessions.clone()
                     };
-                    persist_sessions(&state.paths, &snapshot).await?;
+                    persist_sessions(state, &snapshot).await?;
                     super::pending::clear_pending_response_patch_marker(&state.paths, session_id)
                         .await?;
                     commit_delivered_final_output(state, session_id, content, turn_id).await?;
@@ -899,7 +899,7 @@ pub(crate) async fn deliver_final_output_once(
                                 }
                                 sessions.clone()
                             };
-                            persist_sessions(&state.paths, &snapshot).await?;
+                            persist_sessions(state, &snapshot).await?;
                             commit_delivered_final_output(state, session_id, content, turn_id)
                                 .await?;
                             return Ok(());

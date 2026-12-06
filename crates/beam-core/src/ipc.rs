@@ -126,6 +126,10 @@ pub struct InitConfig {
     pub herdr_workspace_id: Option<String>,
     #[serde(default)]
     pub herdr_pane_id: Option<String>,
+    /// Worker generation reserved by the daemon before spawn. Every event the
+    /// worker emits is wrapped with this value.
+    #[serde(default)]
+    pub worker_generation: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -234,9 +238,34 @@ pub enum WorkerToDaemon {
     },
 }
 
+/// Envelope around every worker-to-daemon event. The generation is checked at
+/// the daemon before admitting the payload; an event from a replaced worker is
+/// dropped instead of mutating the replacement's session state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkerEventEnvelope {
+    pub generation: u64,
+    pub payload: WorkerToDaemon,
+}
+
 /// A single transcript source candidate for disambiguation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TranscriptChoice {
     pub session_id: String,
     pub label: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_event_envelope_roundtrips_with_generation() {
+        let envelope = WorkerEventEnvelope {
+            generation: 17,
+            payload: WorkerToDaemon::PromptReady,
+        };
+        let line = serde_json::to_string(&envelope).unwrap();
+        let parsed: WorkerEventEnvelope = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed, envelope);
+    }
 }

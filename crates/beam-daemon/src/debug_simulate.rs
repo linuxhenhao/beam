@@ -222,6 +222,7 @@ mod tests {
                 "sess-w".to_string(),
                 WorkerHandle {
                     child,
+                    generation: 0,
                     stdin: Arc::new(Mutex::new(stdin)),
                 },
             );

@@ -28,7 +28,7 @@ pub(crate) async fn send_input(
             session.current_turn_id = Some(turn_id.clone());
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
@@ -98,7 +98,7 @@ pub(crate) async fn close_session(
         }
         sessions.clone()
     };
-    persist_sessions(&state.paths, &snapshot)
+    persist_sessions(&state, &snapshot)
         .await
         .map_err(internal_error)?;
     if let Err(err) = clear_pending_response_patch_marker(&state.paths, &session_id).await {
@@ -168,7 +168,7 @@ pub(crate) async fn restart_session(
             }
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
@@ -181,6 +181,7 @@ pub(crate) async fn restart_session(
 
     let prompt_turn_id = (!req.prompt.is_empty()).then(next_session_turn_id);
     let init = InitConfig {
+        worker_generation: 0,
         prompt: req.prompt,
         prompt_turn_id,
         resume: false,
@@ -221,7 +222,7 @@ pub(crate) async fn resume_session(
             clear_pending_response_tracking(entry);
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
@@ -234,6 +235,7 @@ pub(crate) async fn resume_session(
 
     let prompt_turn_id = (!req.prompt.is_empty()).then(next_session_turn_id);
     let init = InitConfig {
+        worker_generation: 0,
         prompt: req.prompt,
         prompt_turn_id,
         resume: true,
@@ -329,6 +331,7 @@ pub(crate) async fn adopt_zellij_session(
         .map(|bot| bot.lark_app_secret.clone())
         .unwrap_or_default();
     let session = Session {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -390,12 +393,13 @@ pub(crate) async fn adopt_zellij_session(
             sessions.insert(session_id.clone(), session.clone());
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot)
+        persist_sessions(&state, &snapshot)
             .await
             .map_err(internal_error)?;
     }
 
     let init = InitConfig {
+        worker_generation: 0,
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -657,7 +661,7 @@ pub(crate) async fn dispatch_event_outcome(
                     }
                     sessions.clone()
                 };
-                let _ = persist_sessions(&state.paths, &snapshot).await;
+                let _ = persist_sessions(state, &snapshot).await;
                 let _ = send_input(
                     State(state.clone()),
                     AxumPath(session.session_id.clone()),
@@ -692,7 +696,7 @@ pub(crate) async fn dispatch_event_outcome(
                     }
                     sessions.clone()
                 };
-                let _ = persist_sessions(&state.paths, &snapshot).await;
+                let _ = persist_sessions(state, &snapshot).await;
                 let session_locale = snapshot
                     .get(&session.session_id)
                     .and_then(|entry| entry.locale.as_deref())

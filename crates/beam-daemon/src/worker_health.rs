@@ -19,11 +19,15 @@ pub(crate) async fn run_worker_ready_watchdog(
     state: AppState,
     session_id: String,
     timeout: std::time::Duration,
+    generation: u64,
 ) {
     tokio::time::sleep(timeout).await;
     let session = {
         let sessions = state.sessions.lock().await;
-        sessions.get(&session_id).cloned()
+        sessions
+            .get(&session_id)
+            .filter(|session| session.worker_generation == generation)
+            .cloned()
     };
     let Some(session) = session else {
         return;
@@ -222,6 +226,7 @@ mod tests {
             state.clone(),
             session_id.to_string(),
             std::time::Duration::ZERO,
+            0,
         )
         .await;
 
@@ -267,6 +272,7 @@ mod tests {
             state.clone(),
             session_id.to_string(),
             std::time::Duration::ZERO,
+            0,
         )
         .await;
 

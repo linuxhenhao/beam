@@ -59,55 +59,16 @@ mod workflow_resume;
 mod workflow_runtime_driver;
 mod zellij_adopt;
 mod zellij_web;
-
 // Re-export daemon types (used across modules and externally)
 pub use daemon_types::RunOptions;
 pub(crate) use daemon_types::*;
-
 // Re-export workflow catalog items for backward compatibility (used by route handlers and tests)
 pub(crate) use workflow_catalog::*;
 // Re-export workflow execution items for backward compatibility (used by route handlers and tests)
 pub(crate) use workflow_execution::*;
 // Re-export workflow resume items for backward compatibility (used by route handlers and tests)
-pub(crate) use api_token::*;
-pub(crate) use connector_runtime::*;
-pub(crate) use external_host_watcher::*;
-pub(crate) use final_output::*;
-pub(crate) use ip_resolver::*;
-pub(crate) use lark_api_helpers::*;
-pub(crate) use lark_card_builders::*;
-pub(crate) use lark_delivery::*;
-pub(crate) use lark_dispatch::*;
-#[allow(unused_imports)]
-pub(crate) use lark_history::*;
-pub(crate) use lark_identity::*;
-pub(crate) use lark_ingress::*;
-pub(crate) use lark_parse::*;
-pub(crate) use lark_replies::*;
-pub(crate) use lark_security::*;
-pub(crate) use lark_session_cards::*;
-pub(crate) use opencode_adopt_resolver::*;
-pub(crate) use persistence::*;
-pub(crate) use route_handlers::*;
-pub(crate) use session_cards::*;
-pub(crate) use session_creation::*;
-pub(crate) use utils::*;
-pub(crate) use worker_lifecycle::*;
-pub(crate) use workflow_approval_cards::*;
-pub(crate) use workflow_resume::*;
-pub(crate) use zellij_adopt::*;
-
-#[cfg(test)]
-use dashboard_support::{
-    WebhookTriggerRecord, extract_dashboard_token, write_webhook_trigger_records,
-};
-use dashboard_support::{
-    dashboard_gate, dashboard_token_is_valid, load_observed_bot_open_ids_for_app,
-    load_observed_bots_for_chat, mint_dashboard_token, read_webhook_trigger_records,
-    record_observed_bots,
-};
-
 use anyhow::{Context, Result};
+pub(crate) use api_token::*;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -124,19 +85,30 @@ use beam_core::{
     CreateSessionRequest, CustomTrigger, DaemonOverview, DaemonRuntimeState, DaemonToWorker,
     DisplayMode, EventDraft, EventLog, EventWindowOpts, FinalOutputKind, FinalOutputRequest,
     InitConfig, PendingResponseCardState, RestartSessionRequest, ResumeSessionRequest,
-    RunChatBinding, RunStatus, ScheduleChatType, ScreenStatus, Session, SessionGroup,
-    SessionInputRequest, SessionLocateInfo, SessionScope, SessionStatus, SessionSummary,
-    TalkEvaluation, TermActionKey, TranscriptChoice, TuiPromptOption, WaitResolution,
-    WorkerToDaemon, WorkflowActor, WorkflowOutputRef, can_operate, evaluate_talk,
-    parse_workflow_definition, read_event_window, read_run_events_pure, read_run_snapshot,
-    resolve_custom_trigger, resolve_trigger_message, scan_cold_workflow_runs,
+    RunChatBinding, RunStatus, ScreenStatus, Session, SessionGroup, SessionInputRequest,
+    SessionLocateInfo, SessionScope, SessionStatus, SessionSummary, TalkEvaluation, TermActionKey,
+    TranscriptChoice, TuiPromptOption, WaitResolution, WorkerEventEnvelope, WorkerToDaemon,
+    WorkflowActor, WorkflowOutputRef, can_operate, evaluate_talk, parse_workflow_definition,
+    read_event_window, read_run_events_pure, read_run_snapshot, resolve_custom_trigger,
+    resolve_trigger_message, scan_cold_workflow_runs,
 };
 use chrono::Utc;
+pub(crate) use connector_runtime::*;
 use connector_store::{
     ConnectorDefinition, ConnectorLifecycleExtractors, ConnectorLoggingPolicy,
     ConnectorPromptEnvelope, ConnectorRateLimit, ConnectorTarget, ConnectorVerify,
     delete_connector, get_connector, list_connectors, upsert_connector,
 };
+#[cfg(test)]
+use dashboard_support::{
+    WebhookTriggerRecord, extract_dashboard_token, write_webhook_trigger_records,
+};
+use dashboard_support::{
+    dashboard_gate, dashboard_token_is_valid, load_observed_bot_open_ids_for_app,
+    load_observed_bots_for_chat, mint_dashboard_token, read_webhook_trigger_records,
+    record_observed_bots,
+};
+pub(crate) use external_host_watcher::*;
 use feishu_sdk::{
     card::CardAction,
     core as feishu_core,
@@ -145,9 +117,28 @@ use feishu_sdk::{
     },
     ws::{StreamClient, StreamConfig},
 };
+pub(crate) use final_output::*;
 use hmac::{Hmac, KeyInit, Mac};
+pub(crate) use ip_resolver::*;
+pub(crate) use lark_api_helpers::*;
+pub(crate) use lark_card_builders::*;
+pub(crate) use lark_delivery::*;
+pub(crate) use lark_dispatch::*;
+#[allow(unused_imports)]
+pub(crate) use lark_history::*;
+pub(crate) use lark_identity::*;
+pub(crate) use lark_ingress::*;
+pub(crate) use lark_parse::*;
+pub(crate) use lark_replies::*;
+pub(crate) use lark_security::*;
+pub(crate) use lark_session_cards::*;
+pub(crate) use opencode_adopt_resolver::*;
+pub(crate) use persistence::*;
 use reqwest::Client;
+pub(crate) use route_handlers::*;
 use serde_json::Value;
+pub(crate) use session_cards::*;
+pub(crate) use session_creation::*;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -159,12 +150,17 @@ use trigger_log::{
     TriggerLogStats, list_trigger_logs, new_trigger_id as new_trigger_log_id, prune_trigger_logs,
     summarize_trigger_logs,
 };
+pub(crate) use utils::*;
 use uuid::Uuid;
 use webhook_key::{
     create_webhook_secret, delete_webhook_secret, generate_webhook_secret_plaintext,
     get_webhook_secret, list_webhook_secret_refs, set_webhook_secret,
 };
 use webhook_lifecycle::{begin_webhook_lifecycle_firing, resolve_webhook_lifecycle_group};
+pub(crate) use worker_lifecycle::*;
+pub(crate) use workflow_approval_cards::*;
+pub(crate) use workflow_resume::*;
+pub(crate) use zellij_adopt::*;
 
 pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -239,6 +235,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         paths: paths.clone(),
         started_at,
         sessions: Arc::new(Mutex::new(sessions)),
+        session_writer: Arc::new(Mutex::new(())),
         workers: Arc::new(Mutex::new(HashMap::new())),
         worker_health: Arc::new(Mutex::new(HashMap::new())),
         attempt_resumes: Arc::new(Mutex::new(HashMap::new())),
@@ -311,7 +308,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         );
         let snapshot = sessions.clone();
         drop(sessions);
-        persist_sessions(&state.paths, &snapshot).await?;
+        persist_sessions(&state, &snapshot).await?;
         restore_candidates
     };
     for session in restore_candidates {

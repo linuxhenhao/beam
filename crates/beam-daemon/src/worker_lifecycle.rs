@@ -1,124 +1,19 @@
 use super::worker_health::{WORKER_READY_TIMEOUT, run_worker_ready_watchdog};
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_schedule_task(
-    state: &AppState,
-    task_id: &str,
-    prompt: &str,
-    working_dir: &str,
-    chat_id: &str,
-    lark_app_id: Option<&str>,
-    root_message_id: Option<&str>,
-    scope: Option<&str>,
-    chat_type: Option<&ScheduleChatType>,
-    _task_name: &str,
-) -> Result<()> {
-    use beam_core::{ScheduleChatType, SessionScope};
-    let lark_app_id = lark_app_id.unwrap_or("local");
-    let bot = state
-        .bots
-        .get(lark_app_id)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("bot not found for schedule task {}", task_id))?;
-
-    // Create session for this schedule execution
-    let session_id = Uuid::new_v4().to_string();
-    let scope = match scope.unwrap_or("chat") {
-        "thread" => SessionScope::Thread,
-        _ => SessionScope::Chat,
-    };
-    let chat_type_str = match chat_type {
-        Some(ScheduleChatType::Group) => Some("group"),
-        Some(ScheduleChatType::P2p) => Some("p2p"),
-        Some(ScheduleChatType::TopicGroup) => Some("topicGroup"),
-        None => None,
-    };
-    let session = Session {
-        session_id: session_id.clone(),
-        backend_kind: BackendKind::Zellij,
-        herdr_session: None,
-        herdr_workspace_id: None,
-        herdr_pane_id: None,
-        title: format!("schedule:{}", task_id),
-        chat_id: chat_id.to_string(),
-        root_message_id: root_message_id.unwrap_or(chat_id).to_string(),
-        chat_type: chat_type_str.map(|s| s.to_string()),
-        scope,
-        status: SessionStatus::Active,
-        created_at: Utc::now(),
-        working_dir: Some(working_dir.to_string()),
-        lark_app_id: lark_app_id.to_string(),
-        cli_id: Some(bot.cli_id.clone()),
-        cli_bin: bot.cli_bin.clone(),
-        cgroup_slice: bot.cgroup_slice.clone(),
-        owner_open_id: Some(String::new()),
-        quote_target_sender_open_id: None,
-        bot_name: None,
-        bot_open_id: None,
-        cli_session_id: None,
-        last_cli_input: None,
-        stream_card_id: None,
-        stream_card_nonce: None,
-        display_mode: None,
-        current_screen: None,
-        current_image_key: None,
-        tui_prompt_card_id: None,
-        tui_prompt_options: Vec::new(),
-        tui_prompt_multi_select: None,
-        tui_toggled_indices: Vec::new(),
-        pending_response_card_id: None,
-        pending_response_card_state: None,
-        last_patched_response_card_id: None,
-        terminal_url: None,
-        last_final_output_turn_id: None,
-        last_final_output: None,
-        last_explicit_send_at: None,
-        adopted_from: None,
-        model: None,
-        locale: None,
-        resume_session_id: None,
-        disable_cli_bypass: false,
-        initial_prompt: None,
-        thread_id: None,
-        usage_limit: None,
-        cli_args: Vec::new(),
-        quote_target_id: None,
-        worker_pid: None,
-        last_screen_status: None,
-        closed_at: None,
-        agent_attention: None,
-        current_turn_id: None,
-    };
-
-    // Persist session
-    {
-        let mut sessions = state.sessions.lock().await;
-        sessions.insert(session_id.clone(), session.clone());
-        let snapshot = sessions.clone();
-        drop(sessions);
-        persist_sessions(&state.paths, &snapshot).await?;
-    }
-
-    // Build init config and spawn worker
-    let init = build_init_from_session(&session, &state.config, &state.bots)?;
-    spawn_worker(state.clone(), session.clone(), init).await?;
-
-    // Send the schedule prompt as input
-    let msg = DaemonToWorker::Message {
-        content: prompt.to_string(),
-        turn_id: Uuid::new_v4().to_string(),
-    };
-    send_worker_message(&state.workers, &session_id, &msg).await?;
-
-    Ok(())
-}
+#[path = "worker_lifecycle_schedule.rs"]
+mod worker_lifecycle_schedule;
+pub(crate) use worker_lifecycle_schedule::execute_schedule_task;
 
 pub(crate) async fn spawn_worker(
     state: AppState,
     session: Session,
     init: InitConfig,
 ) -> Result<()> {
+    let mut init = init;
+    let generation = reserve_worker_generation(&state, &session.session_id).await?;
+    init.worker_generation = generation;
+
     // Herdr is fail-closed: probe before every herdr worker spawn.
     if init.backend_kind == BackendKind::Herdr
         && let probe = crate::herdr_probe::probe_herdr(&state.config).await?
@@ -156,7 +51,7 @@ pub(crate) async fn spawn_worker(
     let stdout = child.stdout.take().context("worker stdout was not piped")?;
     let worker_pid = child.id();
 
-    {
+    let persist_result = {
         let snapshot = {
             let mut sessions = state.sessions.lock().await;
             if let Some(entry) = sessions.get_mut(&session.session_id) {
@@ -171,13 +66,46 @@ pub(crate) async fn spawn_worker(
             }
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot).await?;
+        persist_sessions(&state, &snapshot).await
+    };
+    if let Err(err) = persist_result {
+        // Do not leave a live child behind or a PID that was never durably
+        // committed: the caller sees a spawn failure and no worker.
+        {
+            let mut sessions = state.sessions.lock().await;
+            if let Some(entry) = sessions.get_mut(&session.session_id)
+                && entry.worker_generation == generation
+            {
+                entry.worker_pid = None;
+            }
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Err(err);
+    }
+
+    let generation_is_current = {
+        let sessions = state.sessions.lock().await;
+        sessions
+            .get(&session.session_id)
+            .map(|entry| entry.worker_generation == generation)
+            .unwrap_or(false)
+    };
+    if !generation_is_current {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        anyhow::bail!(
+            "worker generation {} for session {} was superseded during spawn",
+            generation,
+            session.session_id
+        );
     }
 
     state.workers.lock().await.insert(
         session.session_id.clone(),
         WorkerHandle {
             child,
+            generation,
             stdin: Arc::new(Mutex::new(stdin)),
         },
     );
@@ -188,13 +116,39 @@ pub(crate) async fn spawn_worker(
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            match serde_json::from_str::<WorkerToDaemon>(&line) {
-                Ok(WorkerToDaemon::Ready {
+            let envelope = match serde_json::from_str::<WorkerEventEnvelope>(&line) {
+                Ok(envelope) => envelope,
+                Err(err) => {
+                    warn!(
+                        "failed to parse worker envelope for {}: {}",
+                        session_id_for_task, err
+                    );
+                    continue;
+                }
+            };
+            if !worker_event_is_current(
+                &state,
+                &session_id_for_task,
+                generation,
+                envelope.generation,
+            )
+            .await
+            {
+                debug!(
+                    session = %session_id_for_task,
+                    expected_generation = generation,
+                    received_generation = envelope.generation,
+                    "stale worker event discarded"
+                );
+                continue;
+            }
+            match envelope.payload {
+                WorkerToDaemon::Ready {
                     zellij_session,
                     backend_kind,
                     herdr_workspace_id,
                     herdr_pane_id,
-                }) => {
+                } => {
                     {
                         let external_host = current_external_host(&state).await;
                         let snapshot = {
@@ -218,7 +172,7 @@ pub(crate) async fn spawn_worker(
                             }
                             sessions.clone()
                         };
-                        let _ = persist_sessions(&state.paths, &snapshot).await;
+                        let _ = persist_sessions(&state, &snapshot).await;
                         // Record the zellij session name for this beam session
                         if !zellij_session.is_empty() {
                             info!(
@@ -244,11 +198,11 @@ pub(crate) async fn spawn_worker(
                     let _ =
                         resend_display_mode_after_worker_ready(&state, &session_id_for_task).await;
                 }
-                Ok(WorkerToDaemon::ScreenUpdate {
+                WorkerToDaemon::ScreenUpdate {
                     content,
                     status,
                     usage_limit,
-                }) => {
+                } => {
                     {
                         let snapshot = {
                             let mut sessions = state.sessions.lock().await;
@@ -259,7 +213,7 @@ pub(crate) async fn spawn_worker(
                             }
                             sessions.clone()
                         };
-                        let _ = persist_sessions(&state.paths, &snapshot).await;
+                        let _ = persist_sessions(&state, &snapshot).await;
                     }
                     if let Some(usage_limit) = usage_limit.clone() {
                         arm_usage_limit_retry_timer(
@@ -275,12 +229,12 @@ pub(crate) async fn spawn_worker(
                     )
                     .await;
                 }
-                Ok(WorkerToDaemon::ScreenshotUploaded {
+                WorkerToDaemon::ScreenshotUploaded {
                     image_key,
                     status,
                     usage_limit,
                     turn_id,
-                }) => {
+                } => {
                     // Compare-and-swap (CAS) guard: only accept screenshot
                     // uploads when the session is Active and the turn_id
                     // matches the session's current_turn_id.
@@ -347,7 +301,7 @@ pub(crate) async fn spawn_worker(
                                 }
                                 sessions.clone()
                             };
-                            let _ = persist_sessions(&state.paths, &snapshot).await;
+                            let _ = persist_sessions(&state, &snapshot).await;
                         }
                         if let Some(usage_limit) = usage_limit.clone() {
                             arm_usage_limit_retry_timer(
@@ -364,7 +318,7 @@ pub(crate) async fn spawn_worker(
                         .await;
                     }
                 }
-                Ok(WorkerToDaemon::CliSessionId { cli_session_id }) => {
+                WorkerToDaemon::CliSessionId { cli_session_id } => {
                     let snapshot = {
                         let mut sessions = state.sessions.lock().await;
                         if let Some(entry) = sessions.get_mut(&session_id_for_task) {
@@ -372,13 +326,13 @@ pub(crate) async fn spawn_worker(
                         }
                         sessions.clone()
                     };
-                    let _ = persist_sessions(&state.paths, &snapshot).await;
+                    let _ = persist_sessions(&state, &snapshot).await;
                 }
-                Ok(WorkerToDaemon::TuiPrompt {
+                WorkerToDaemon::TuiPrompt {
                     description,
                     options,
                     multi_select,
-                }) => {
+                } => {
                     let snapshot = {
                         let sessions = state.sessions.lock().await;
                         sessions.get(&session_id_for_task).cloned()
@@ -417,7 +371,7 @@ pub(crate) async fn spawn_worker(
                                     }
                                     sessions.clone()
                                 };
-                                let _ = persist_sessions(&state.paths, &snapshot).await;
+                                let _ = persist_sessions(&state, &snapshot).await;
                             }
                             Err(err) => warn!(
                                 "failed to deliver tui prompt card for {}: {}",
@@ -426,7 +380,7 @@ pub(crate) async fn spawn_worker(
                         }
                     }
                 }
-                Ok(WorkerToDaemon::TuiPromptResolved { selected_text }) => {
+                WorkerToDaemon::TuiPromptResolved { selected_text } => {
                     let snapshot = {
                         let sessions = state.sessions.lock().await;
                         sessions.get(&session_id_for_task).cloned()
@@ -457,10 +411,10 @@ pub(crate) async fn spawn_worker(
                             }
                             sessions.clone()
                         };
-                        let _ = persist_sessions(&state.paths, &snapshot).await;
+                        let _ = persist_sessions(&state, &snapshot).await;
                     }
                 }
-                Ok(WorkerToDaemon::PromptReady) => {
+                WorkerToDaemon::PromptReady => {
                     {
                         let snapshot = {
                             let mut sessions = state.sessions.lock().await;
@@ -469,16 +423,16 @@ pub(crate) async fn spawn_worker(
                             }
                             sessions.clone()
                         };
-                        let _ = persist_sessions(&state.paths, &snapshot).await;
+                        let _ = persist_sessions(&state, &snapshot).await;
                     }
                     let _ = patch_lark_streaming_card(&state, &session_id_for_task, "idle").await;
                 }
-                Ok(WorkerToDaemon::FinalOutput {
+                WorkerToDaemon::FinalOutput {
                     content,
                     turn_id,
                     kind,
                     user_text,
-                }) => {
+                } => {
                     let Some(turn_key) = final_output_turn_key(&session_id_for_task, &turn_id)
                     else {
                         continue;
@@ -504,7 +458,7 @@ pub(crate) async fn spawn_worker(
                         if !inflight.insert(turn_key.clone()) {
                             continue;
                         }
-                        let _ = persist_sessions(&state.paths, &sessions_snapshot).await;
+                        let _ = persist_sessions(&state, &sessions_snapshot).await;
                     };
                     let _ = patch_lark_streaming_card(&state, &session_id_for_task, "idle").await;
                     schedule_final_output_delivery(
@@ -517,7 +471,7 @@ pub(crate) async fn spawn_worker(
                         0,
                     );
                 }
-                Ok(WorkerToDaemon::UserNotify { message }) => {
+                WorkerToDaemon::UserNotify { message } => {
                     let snapshot = {
                         let sessions = state.sessions.lock().await;
                         sessions.get(&session_id_for_task).cloned()
@@ -544,7 +498,7 @@ pub(crate) async fn spawn_worker(
                         };
                     }
                 }
-                Ok(WorkerToDaemon::TranscriptChoices { candidates, .. }) => {
+                WorkerToDaemon::TranscriptChoices { candidates, .. } => {
                     let snapshot = {
                         let sessions = state.sessions.lock().await;
                         sessions.get(&session_id_for_task).cloned()
@@ -601,10 +555,10 @@ pub(crate) async fn spawn_worker(
                         );
                     }
                 }
-                Ok(WorkerToDaemon::AdoptPreamble {
+                WorkerToDaemon::AdoptPreamble {
                     user_text,
                     assistant_text,
-                }) => {
+                } => {
                     let snapshot = {
                         let sessions = state.sessions.lock().await;
                         sessions.get(&session_id_for_task).cloned()
@@ -640,7 +594,7 @@ pub(crate) async fn spawn_worker(
                         }
                     }
                 }
-                Ok(WorkerToDaemon::CliExit { code, signal }) => {
+                WorkerToDaemon::CliExit { code, signal } => {
                     // CLI/pane death is not a user close. Keep the beam
                     // session Active so the next inbound message reattaches
                     // (same as unexpected worker EOF). `/close` is what
@@ -659,21 +613,21 @@ pub(crate) async fn spawn_worker(
                             }
                             sessions.clone()
                         };
-                        let _ = persist_sessions(&state.paths, &snapshot).await;
+                        let _ = persist_sessions(&state, &snapshot).await;
                     }
                     let _ =
                         patch_lark_streaming_card(&state, &session_id_for_task, "CLI 已断开").await;
                     break;
                 }
-                Ok(WorkerToDaemon::Error { message }) => {
+                WorkerToDaemon::Error { message } => {
                     warn!("worker {} error: {}", session_id_for_task, message);
                 }
-                Ok(WorkerToDaemon::MuxAgentState {
+                WorkerToDaemon::MuxAgentState {
                     state: agent_state,
                     agent_name: _,
                     pane_id,
                     message,
-                }) => {
+                } => {
                     let _ = crate::backend::handle_mux_agent_state(
                         &state,
                         &session_id_for_task,
@@ -683,9 +637,9 @@ pub(crate) async fn spawn_worker(
                     )
                     .await;
                 }
-                Ok(WorkerToDaemon::Heartbeat {
+                WorkerToDaemon::Heartbeat {
                     processing_since_ms,
-                }) => {
+                } => {
                     let was_unresponsive = {
                         let mut health = state.worker_health.lock().await;
                         let entry = health.entry(session_id_for_task.clone()).or_insert(
@@ -723,18 +677,12 @@ pub(crate) async fn spawn_worker(
                         }
                     }
                 }
-                Err(err) => {
-                    warn!(
-                        "failed to parse worker message for {}: {}",
-                        session_id_for_task, err
-                    );
-                }
             }
         }
 
         // Worker stdout hit EOF: the worker process exited (graceful CliExit,
         // daemon-requested close/restart, or an unexpected kill/crash).
-        handle_worker_eof(&state, &session_id_for_task, worker_pid).await;
+        handle_worker_eof(&state, &session_id_for_task, worker_pid, generation).await;
     });
 
     // Watchdog: if the worker never reports Ready (e.g. the terminal backend
@@ -747,11 +695,41 @@ pub(crate) async fn spawn_worker(
             state,
             watchdog_session_id,
             WORKER_READY_TIMEOUT,
+            generation,
         ));
     }
 
     info!("spawned worker for session {}", session_id);
     Ok(())
+}
+
+/// Reserve the next worker generation and durably persist it before a spawn.
+/// A failed write restores the previous value and aborts the spawn, so a
+/// generation is never "active" in memory without being on disk.
+async fn reserve_worker_generation(state: &AppState, session_id: &str) -> Result<u64> {
+    let _writer = state.session_writer.lock().await;
+    let (previous, generation, snapshot) = {
+        let mut sessions = state.sessions.lock().await;
+        let entry = sessions
+            .get_mut(session_id)
+            .with_context(|| format!("session {} disappeared before worker spawn", session_id))?;
+        let previous = entry.worker_generation;
+        let generation = previous
+            .checked_add(1)
+            .context("worker generation counter exhausted")?;
+        entry.worker_generation = generation;
+        (previous, generation, sessions.clone())
+    };
+    if let Err(err) = write_session_store(&state.paths, snapshot).await {
+        let mut sessions = state.sessions.lock().await;
+        if let Some(entry) = sessions.get_mut(session_id)
+            && entry.worker_generation == generation
+        {
+            entry.worker_generation = previous;
+        }
+        return Err(err);
+    }
+    Ok(generation)
 }
 
 /// CLI process exit is not a user close. Clear the worker pid and leave
@@ -765,10 +743,18 @@ pub(crate) fn apply_reported_cli_exit(session: &mut Session) {
 /// `ensure_worker_for_session` respawns (resumes) the worker instead of
 /// no-oping on a stale entry. Intentional teardowns (session already Closed
 /// via `/close`, or the handle already removed by close/restart) are no-ops.
-async fn handle_worker_eof(state: &AppState, session_id: &str, worker_pid: Option<u32>) {
+async fn handle_worker_eof(
+    state: &AppState,
+    session_id: &str,
+    worker_pid: Option<u32>,
+    generation: u64,
+) {
     let removed = {
         let mut workers = state.workers.lock().await;
-        let is_current = workers.get(session_id).and_then(|h| h.child.id()) == worker_pid;
+        let is_current = workers
+            .get(session_id)
+            .map(|h| h.generation == generation && h.child.id() == worker_pid)
+            .unwrap_or(false);
         if is_current {
             workers.remove(session_id)
         } else {
@@ -798,11 +784,34 @@ async fn handle_worker_eof(state: &AppState, session_id: &str, worker_pid: Optio
     let snapshot = {
         let mut sessions = state.sessions.lock().await;
         if let Some(entry) = sessions.get_mut(session_id) {
-            entry.worker_pid = None;
+            // A replacement worker may already own this session; never clear
+            // its PID from the old worker's EOF.
+            if entry.worker_generation == generation {
+                entry.worker_pid = None;
+            }
         }
         sessions.clone()
     };
-    let _ = persist_sessions(&state.paths, &snapshot).await;
+    let _ = persist_sessions(state, &snapshot).await;
+}
+
+/// An event is admissible only when it was emitted by the worker process that
+/// currently owns the session slot. Generation is checked at admission, not
+/// just once when the reader task starts.
+async fn worker_event_is_current(
+    state: &AppState,
+    session_id: &str,
+    expected: u64,
+    received: u64,
+) -> bool {
+    if expected != received {
+        return false;
+    }
+    let workers = state.workers.lock().await;
+    workers
+        .get(session_id)
+        .map(|handle| handle.generation == expected)
+        .unwrap_or(false)
 }
 
 pub(crate) fn build_init_from_session(
@@ -849,6 +858,7 @@ pub(crate) fn build_init_from_session(
         screen_analyzer: config.screen_analyzer.clone(),
         bot_name: session.bot_name.clone(),
         bot_open_id: session.bot_open_id.clone(),
+        worker_generation: session.worker_generation,
         disable_cli_bypass: session.disable_cli_bypass,
         initial_prompt: session.initial_prompt.clone(),
         model: session.model.clone(),
@@ -856,18 +866,18 @@ pub(crate) fn build_init_from_session(
         resume_session_id: session.resume_session_id.clone(),
     })
 }
-
 pub(crate) async fn send_worker_message(
     workers: &Arc<Mutex<HashMap<String, WorkerHandle>>>,
     session_id: &str,
     msg: &DaemonToWorker,
 ) -> Result<()> {
     let line = serde_json::to_string(msg)?;
-    let write_result = {
+    let (write_result, handle_generation) = {
         let workers_guard = workers.lock().await;
         let handle = workers_guard
             .get(session_id)
             .with_context(|| format!("worker not running for session {}", session_id))?;
+        let handle_generation = handle.generation;
         let mut stdin = handle.stdin.lock().await;
         let write = async {
             stdin.write_all(line.as_bytes()).await?;
@@ -875,7 +885,7 @@ pub(crate) async fn send_worker_message(
             stdin.flush().await?;
             Ok::<(), std::io::Error>(())
         };
-        write.await
+        (write.await, handle_generation)
     };
     match write_result {
         Ok(()) => Ok(()),
@@ -884,7 +894,18 @@ pub(crate) async fn send_worker_message(
             // stale entry so the next ensure_worker_for_session respawns
             // (resumes) the worker instead of no-oping, and surface the
             // failure to the caller instead of silently "succeeding".
-            let removed = workers.lock().await.remove(session_id);
+            let removed = {
+                let mut guard = workers.lock().await;
+                let is_current = guard
+                    .get(session_id)
+                    .map(|handle| handle.generation == handle_generation)
+                    .unwrap_or(false);
+                if is_current {
+                    guard.remove(session_id)
+                } else {
+                    None
+                }
+            };
             if let Some(mut handle) = removed {
                 let _ = handle.child.wait().await;
             }
@@ -896,22 +917,6 @@ pub(crate) async fn send_worker_message(
         Err(err) => Err(err.into()),
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::apply_reported_cli_exit;
-    use crate::tests::test_helpers::make_session;
-    use beam_core::SessionStatus;
-
-    #[test]
-    fn reported_cli_exit_keeps_session_active() {
-        let mut session = make_session("s1");
-        session.status = SessionStatus::Active;
-        session.closed_at = None;
-        session.worker_pid = Some(42);
-        apply_reported_cli_exit(&mut session);
-        assert_eq!(session.status, SessionStatus::Active);
-        assert!(session.closed_at.is_none());
-        assert!(session.worker_pid.is_none());
-    }
-}
+#[path = "worker_lifecycle_tests.rs"]
+mod tests;

@@ -400,6 +400,7 @@ pub(crate) mod test_support {
     /// fields with struct-update syntax (`..test_support::test_init("kimi")`).
     pub(crate) fn test_init(cli_id: &str) -> InitConfig {
         InitConfig {
+            worker_generation: 0,
             session_id: "session-test".to_string(),
             backend_kind: Default::default(),
             herdr_session: None,

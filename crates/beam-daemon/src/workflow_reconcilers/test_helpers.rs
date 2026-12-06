@@ -29,6 +29,7 @@ pub(super) fn make_state(paths: &BeamPaths) -> AppState {
         paths: paths.clone(),
         started_at: chrono::Utc::now(),
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        session_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         workers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         worker_health: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         attempt_resumes: Arc::new(tokio::sync::Mutex::new(HashMap::new())),

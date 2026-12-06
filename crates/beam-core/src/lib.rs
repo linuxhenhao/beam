@@ -51,7 +51,8 @@ pub use config::{
 };
 pub use ipc::{
     CliUsageLimitKind, CliUsageLimitState, DaemonToWorker, DisplayMode, FinalOutputKind,
-    InitConfig, ScreenStatus, TermActionKey, TranscriptChoice, TuiPromptOption, WorkerToDaemon,
+    InitConfig, ScreenStatus, TermActionKey, TranscriptChoice, TuiPromptOption,
+    WorkerEventEnvelope, WorkerToDaemon,
 };
 pub use paths::BeamPaths;
 pub use permissions::{

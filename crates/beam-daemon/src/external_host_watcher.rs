@@ -32,7 +32,7 @@ async fn apply_external_host_update(
             if changed_sessions > 0 {
                 let snapshot = sessions.clone();
                 drop(sessions);
-                persist_sessions(&state.paths, &snapshot).await?;
+                persist_sessions(state, &snapshot).await?;
             }
             changed_sessions
         };

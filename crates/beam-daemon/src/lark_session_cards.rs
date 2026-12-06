@@ -72,7 +72,7 @@ pub(crate) async fn begin_lark_turn_card(
             }
             return Ok(());
         };
-        persist_sessions(&state.paths, &sessions_snapshot).await?;
+        persist_sessions(state, &sessions_snapshot).await?;
         entry
     };
 
@@ -115,7 +115,7 @@ pub(crate) async fn ensure_lark_pending_card(state: &AppState, session_id: &str)
             }
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot).await?;
+        persist_sessions(state, &snapshot).await?;
     }
     let session = {
         let sessions = state.sessions.lock().await;
@@ -143,7 +143,7 @@ pub(crate) async fn ensure_lark_pending_card(state: &AppState, session_id: &str)
         }
         sessions.clone()
     };
-    persist_sessions(&state.paths, &snapshot).await?;
+    persist_sessions(state, &snapshot).await?;
     if let Some(session) = snapshot.get(session_id) {
         let _ = recall_frozen_cards(state, session).await;
     }
@@ -176,7 +176,7 @@ pub(crate) async fn ensure_lark_streaming_card(
             }
             sessions.clone()
         };
-        persist_sessions(&state.paths, &snapshot).await?;
+        persist_sessions(state, &snapshot).await?;
     }
     let session = {
         let sessions = state.sessions.lock().await;
@@ -203,7 +203,7 @@ pub(crate) async fn ensure_lark_streaming_card(
         }
         sessions.clone()
     };
-    persist_sessions(&state.paths, &snapshot).await?;
+    persist_sessions(state, &snapshot).await?;
     if let Some(session) = snapshot.get(session_id) {
         let _ = recall_frozen_cards(state, session).await;
     }
@@ -274,10 +274,7 @@ pub(crate) fn arm_usage_limit_retry_timer(
             let Some((entry, sessions_snapshot)) = snapshot else {
                 return;
             };
-            if persist_sessions(&state.paths, &sessions_snapshot)
-                .await
-                .is_err()
-            {
+            if persist_sessions(&state, &sessions_snapshot).await.is_err() {
                 return;
             }
             entry
@@ -329,7 +326,7 @@ pub(crate) async fn post_or_refresh_lark_session_card(
                 }
                 sessions.clone()
             };
-            persist_sessions(&state.paths, &snapshot).await?;
+            persist_sessions(state, &snapshot).await?;
             if let Some(session) = snapshot.get(session_id) {
                 let _ = recall_frozen_cards(state, session).await;
             }
