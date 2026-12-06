@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapter::test_support::{home_test_lock, set_home, temp_home, test_init};
+use crate::adapter::{OutputAttribution, PendingInputOccurrence, TurnInputContext};
 use async_trait::async_trait;
 use beam_core::{AdoptedFrom, BackendKind};
 use std::fs::{self, create_dir_all};
@@ -324,15 +325,24 @@ fn poll_emits_final_text_after_end_turn_and_dedupes() {
         ],
     );
     let mut state = state_from_init(&init_for(working_dir));
+    state.pending_inputs.push_back(PendingInputOccurrence {
+        turn_id: "turn-a".to_string(),
+        normalized_text: normalize_history_text("hello grok"),
+        boundary: Some(0),
+    });
 
     let first = state.poll().expect("poll");
-    assert_eq!(first.final_output.as_deref(), Some("Grok final reply"));
-    assert_eq!(first.final_output_kind, Some(FinalOutputKind::Bridge));
+    assert_eq!(first.completed_outputs.len(), 1);
+    assert_eq!(first.completed_outputs[0].content, "Grok final reply");
+    assert!(matches!(
+        &first.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+    ));
     assert!(first.prompt_ready);
     assert_eq!(first.cli_session_id.as_deref(), Some(SAMPLE_SESSION));
 
     let second = state.poll().expect("poll again");
-    assert!(second.final_output.is_none());
+    assert!(second.completed_outputs.is_empty());
     assert!(!second.prompt_ready);
 }
 
@@ -398,8 +408,14 @@ fn poll_recovers_after_truncation_and_re_emits() {
         ],
     );
     let mut state = state_from_init(&init_for(working_dir));
+    state.pending_inputs.push_back(PendingInputOccurrence {
+        turn_id: "turn-a".to_string(),
+        normalized_text: normalize_history_text("question"),
+        boundary: Some(0),
+    });
     let first = state.poll().expect("poll");
-    assert_eq!(first.final_output.as_deref(), Some("first reply"));
+    assert_eq!(first.completed_outputs.len(), 1);
+    assert_eq!(first.completed_outputs[0].content, "first reply");
 
     fs::write(&updates, "").unwrap();
     append_updates(
@@ -411,6 +427,158 @@ fn poll_recovers_after_truncation_and_re_emits() {
     );
     let second = state.poll().expect("poll after truncation");
     assert_eq!(second.final_output.as_deref(), Some("first reply"));
+}
+
+#[test]
+fn queued_identical_inputs_bind_in_occurrence_order() {
+    let (home, _lock, _home_guard, _grok_home) = isolate_home("beam-grok-attribution");
+    let working_dir = "/tmp/beam-grok-work";
+    let updates = updates_path(&home, working_dir, SAMPLE_SESSION);
+    append_updates(
+        &updates,
+        &[
+            user_chunk(SAMPLE_SESSION, "same ask"),
+            agent_chunk(SAMPLE_SESSION, "same answer"),
+            turn_completed(SAMPLE_SESSION, "end_turn"),
+            user_chunk(SAMPLE_SESSION, "same ask"),
+            agent_chunk(SAMPLE_SESSION, "same answer"),
+            turn_completed(SAMPLE_SESSION, "end_turn"),
+        ],
+    );
+    let mut state = state_from_init(&init_for(working_dir));
+    state.pending_inputs = VecDeque::from([
+        PendingInputOccurrence {
+            turn_id: "turn-a".to_string(),
+            normalized_text: normalize_history_text("same ask"),
+            boundary: Some(0),
+        },
+        PendingInputOccurrence {
+            turn_id: "turn-b".to_string(),
+            normalized_text: normalize_history_text("same ask"),
+            boundary: Some(0),
+        },
+    ]);
+
+    let result = state.poll().expect("poll");
+    assert_eq!(result.completed_outputs.len(), 2);
+    assert_eq!(result.completed_outputs[0].content, "same answer");
+    assert_eq!(result.completed_outputs[1].content, "same answer");
+    assert!(matches!(
+        &result.completed_outputs[0].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+    ));
+    assert!(matches!(
+        &result.completed_outputs[1].attribution,
+        OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-b"
+    ));
+}
+
+#[test]
+fn replayed_final_source_is_suppressed() {
+    let (home, _lock, _home_guard, _grok_home) = isolate_home("beam-grok-replay");
+    let working_dir = "/tmp/beam-grok-work";
+    let updates = updates_path(&home, working_dir, SAMPLE_SESSION);
+    append_updates(
+        &updates,
+        &[
+            user_chunk(SAMPLE_SESSION, "ask"),
+            agent_chunk(SAMPLE_SESSION, "answer"),
+            turn_completed(SAMPLE_SESSION, "end_turn"),
+        ],
+    );
+    let mut state = state_from_init(&init_for(working_dir));
+    state.pending_inputs.push_back(PendingInputOccurrence {
+        turn_id: "turn-a".to_string(),
+        normalized_text: normalize_history_text("ask"),
+        boundary: Some(0),
+    });
+
+    assert_eq!(state.poll().expect("first poll").completed_outputs.len(), 1);
+    state.cursor.skip_to(0);
+    assert!(
+        state
+            .poll()
+            .expect("replay poll")
+            .completed_outputs
+            .is_empty()
+    );
+}
+
+#[test]
+fn adopt_unmatched_user_event_stays_local() {
+    let (home, _lock, _home_guard, _grok_home) = isolate_home("beam-grok-adopt");
+    let working_dir = "/tmp/beam-grok-work";
+    let updates = updates_path(&home, working_dir, SAMPLE_SESSION);
+    append_updates(
+        &updates,
+        &[
+            user_chunk(SAMPLE_SESSION, "local ask"),
+            agent_chunk(SAMPLE_SESSION, "local answer"),
+            turn_completed(SAMPLE_SESSION, "end_turn"),
+        ],
+    );
+    let init = InitConfig {
+        adopted_from: Some(AdoptedFrom {
+            backend_kind: BackendKind::Zellij,
+            tmux_target: None,
+            zellij_session: Some("sess".to_string()),
+            zellij_pane_id: Some("pane".to_string()),
+            herdr_workspace_id: None,
+            herdr_pane_id: None,
+            original_cli_pid: 1,
+            session_id: None,
+            cli_id: Some("grok".to_string()),
+            cwd: working_dir.to_string(),
+            pane_cols: None,
+            pane_rows: None,
+        }),
+        ..init_for(working_dir)
+    };
+    let mut state = state_from_init(&init);
+
+    let result = state.poll().expect("poll");
+    assert_eq!(result.completed_outputs.len(), 1);
+    assert!(matches!(
+        &result.completed_outputs[0].attribution,
+        OutputAttribution::Local { .. }
+    ));
+    assert_eq!(
+        result.completed_outputs[0].kind,
+        Some(FinalOutputKind::LocalTurn)
+    );
+    assert_eq!(
+        result.completed_outputs[0].user_text.as_deref(),
+        Some("local ask")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_write_records_pending_occurrence() {
+    let (home, _lock, _home_guard, _grok_home) = isolate_home("beam-grok-context");
+    let working_dir = "/tmp/beam-grok-work";
+    let updates = updates_path(&home, working_dir, SAMPLE_SESSION);
+    append_updates(&updates, &[]);
+    let mut state = state_from_init(&init_for(working_dir));
+    let backend = RecordingBackend::new(updates.clone(), true);
+    let context = TurnInputContext {
+        turn_id: "turn-a".to_string(),
+        context_path: None,
+    };
+
+    let submit = state
+        .write_input_with_context(&backend, "hello grok", &context)
+        .await
+        .expect("context write");
+    assert!(submit.submitted);
+    assert_eq!(state.pending_inputs.len(), 1);
+    assert_eq!(state.pending_inputs[0].turn_id, "turn-a");
+
+    let submit = state
+        .write_input(&backend, "hello grok")
+        .await
+        .expect("legacy write");
+    assert!(submit.submitted);
+    assert_eq!(state.pending_inputs.len(), 1);
 }
 
 #[test]

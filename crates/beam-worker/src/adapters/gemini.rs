@@ -1,3 +1,5 @@
+use std::collections::{HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs::read_dir;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -7,9 +9,12 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use beam_core::{FinalOutputKind, InitConfig};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::adapter::{
-    Adapter, PollResult, SpawnSpec, SubmitResult, confirm_submit_loop, normalize_history_text,
+    Adapter, PendingInputOccurrence, PollResult, SpawnSpec, SubmitResult, TurnBinding,
+    TurnInputContext, completed_output_for_binding, confirm_submit_loop, normalize_history_text,
+    push_pending_input, take_matching_pending_input,
 };
 use crate::backend::SessionBackend;
 
@@ -19,6 +24,10 @@ struct GeminiRuntimeState {
     cli_session_id: Option<String>,
     transcript_offset: u64,
     emitted_final_text: Option<String>,
+    adopt_mode: bool,
+    pending_inputs: VecDeque<PendingInputOccurrence>,
+    active_bindings: VecDeque<TurnBinding>,
+    emitted_output_sources: HashSet<String>,
 }
 
 static GEMINI_RUNTIME: OnceLock<Mutex<GeminiRuntimeState>> = OnceLock::new();
@@ -44,8 +53,11 @@ fn gemini_tmp_root() -> PathBuf {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GeminiState;
 
-fn state_from_init(_init: &InitConfig) -> GeminiState {
+fn state_from_init(init: &InitConfig) -> GeminiState {
     reset_gemini_runtime();
+    if let Ok(mut runtime) = gemini_runtime().lock() {
+        runtime.adopt_mode = init.adopted_from.is_some();
+    }
     GeminiState
 }
 
@@ -79,47 +91,16 @@ impl Adapter for GeminiState {
         backend: &dyn SessionBackend,
         content: &str,
     ) -> Result<SubmitResult> {
-        let base_path = current_gemini_transcript_path().or_else(latest_gemini_transcript_path);
-        let base_size = base_path
-            .as_ref()
-            .map(|path| file_size(path.as_path()))
-            .unwrap_or_default();
+        self.submit_input(backend, content, None).await
+    }
 
-        backend.send_text(content).await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        backend.send_enter().await?;
-
-        let mut confirm = || -> Result<bool> {
-            let Some(path) =
-                current_gemini_transcript_path().or_else(latest_gemini_transcript_path)
-            else {
-                return Ok(false);
-            };
-            gemini_submit_confirmed(&path, base_size, content)
-        };
-        let mut confirmed = confirm_submit_loop(backend, &mut confirm).await?;
-        if !confirmed {
-            confirmed = confirm()?;
-        }
-
-        if confirmed {
-            if let Some(path) =
-                current_gemini_transcript_path().or_else(latest_gemini_transcript_path)
-            {
-                update_runtime_for_path(&path);
-            }
-            return Ok(SubmitResult {
-                submitted: true,
-                cli_session_id: runtime_snapshot().cli_session_id,
-                ..Default::default()
-            });
-        }
-
-        Ok(SubmitResult {
-            submitted: false,
-            cli_session_id: runtime_snapshot().cli_session_id,
-            failure_reason: Some("Gemini transcript did not confirm submit".to_string()),
-        })
+    async fn write_input_with_context(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: &TurnInputContext,
+    ) -> Result<SubmitResult> {
+        self.submit_input(backend, content, Some(context)).await
     }
 
     fn poll(&mut self) -> Result<PollResult> {
@@ -160,24 +141,164 @@ impl Adapter for GeminiState {
             ..Default::default()
         };
 
-        if let Some(final_text) = snapshot.final_output
+        let mut legacy_final: Option<String> = None;
+        let mut saw_user_event = false;
+        for event in snapshot.events {
+            let source_key = gemini_source_key(&path, event.index, &event.text);
+            if event.is_user {
+                if !runtime.emitted_output_sources.insert(source_key) {
+                    continue;
+                }
+                saw_user_event = true;
+                let normalized = normalize_history_text(&event.text);
+                let binding = match take_matching_pending_input(
+                    &mut runtime.pending_inputs,
+                    &normalized,
+                    event.index as u64,
+                ) {
+                    Some(occurrence) => TurnBinding::Bound {
+                        turn_id: occurrence.turn_id,
+                    },
+                    None if runtime.adopt_mode => TurnBinding::Local {
+                        user_text: Some(event.text),
+                    },
+                    None => TurnBinding::Unattributed {
+                        reason: "gemini user event did not match a submitted turn".to_string(),
+                    },
+                };
+                runtime.active_bindings.push_back(binding);
+                continue;
+            }
+            if !event.is_assistant || event.text.trim().is_empty() {
+                continue;
+            }
+            if runtime.emitted_output_sources.contains(&source_key) {
+                runtime.active_bindings.pop_front();
+                continue;
+            }
+            let binding = match runtime.active_bindings.pop_front() {
+                Some(binding) => Some(binding),
+                None if runtime.adopt_mode => Some(TurnBinding::Local { user_text: None }),
+                None if !saw_user_event => None,
+                None => Some(TurnBinding::Unattributed {
+                    reason: "gemini final had no preceding user event".to_string(),
+                }),
+            };
+            if let Some(binding) = binding {
+                runtime.emitted_output_sources.insert(source_key.clone());
+                result.completed_outputs.push(completed_output_for_binding(
+                    event.text, binding, source_key,
+                ));
+            } else {
+                legacy_final = Some(event.text);
+            }
+        }
+
+        if let Some(final_text) = legacy_final
             && !final_text.is_empty()
             && runtime.emitted_final_text.as_deref() != Some(final_text.as_str())
         {
             runtime.emitted_final_text = Some(final_text.clone());
             result.final_output = Some(final_text);
             result.final_output_kind = Some(FinalOutputKind::Bridge);
-            result.prompt_ready = true;
         }
+        result.prompt_ready = !result.completed_outputs.is_empty() || result.final_output.is_some();
 
         Ok(result)
+    }
+}
+
+impl GeminiState {
+    async fn submit_input(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: Option<&TurnInputContext>,
+    ) -> Result<SubmitResult> {
+        let base_path = current_gemini_transcript_path().or_else(latest_gemini_transcript_path);
+        let base_size = base_path
+            .as_ref()
+            .map(|path| file_size(path.as_path()))
+            .unwrap_or_default();
+        let base_count = base_path
+            .as_ref()
+            .map(|path| gemini_message_count(path).unwrap_or(0))
+            .unwrap_or(0);
+        let baseline_sources = base_path
+            .as_ref()
+            .map(|path| gemini_existing_source_keys(path))
+            .unwrap_or_default();
+
+        backend.send_text(content).await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        backend.send_enter().await?;
+
+        let mut confirm = || -> Result<bool> {
+            let Some(path) =
+                current_gemini_transcript_path().or_else(latest_gemini_transcript_path)
+            else {
+                return Ok(false);
+            };
+            gemini_submit_confirmed(&path, base_size, content)
+        };
+        let mut confirmed = confirm_submit_loop(backend, &mut confirm).await?;
+        if !confirmed {
+            confirmed = confirm()?;
+        }
+
+        if confirmed {
+            if let Some(context) = context {
+                let mut runtime = gemini_runtime().lock().expect("gemini runtime poisoned");
+                runtime.emitted_output_sources.extend(baseline_sources);
+                push_pending_input(
+                    &mut runtime.pending_inputs,
+                    PendingInputOccurrence {
+                        turn_id: context.turn_id.clone(),
+                        normalized_text: normalize_history_text(content),
+                        boundary: Some(base_count),
+                    },
+                );
+                // Reprocess the rewritten transcript from the start; baseline
+                // source keys suppress the pre-existing messages.
+                runtime.transcript_offset = 0;
+            }
+            if let Some(path) =
+                current_gemini_transcript_path().or_else(latest_gemini_transcript_path)
+            {
+                if context.is_none() {
+                    update_runtime_for_path(&path);
+                } else {
+                    let mut runtime = gemini_runtime().lock().expect("gemini runtime poisoned");
+                    runtime.transcript_path = Some(path);
+                }
+            }
+            return Ok(SubmitResult {
+                submitted: true,
+                cli_session_id: runtime_snapshot().cli_session_id,
+                ..Default::default()
+            });
+        }
+
+        Ok(SubmitResult {
+            submitted: false,
+            cli_session_id: runtime_snapshot().cli_session_id,
+            failure_reason: Some("Gemini transcript did not confirm submit".to_string()),
+        })
     }
 }
 
 #[derive(Debug, Clone, Default)]
 struct GeminiTranscriptSnapshot {
     cli_session_id: Option<String>,
-    final_output: Option<String>,
+    events: Vec<GeminiTranscriptEvent>,
+}
+
+#[derive(Debug, Clone)]
+struct GeminiTranscriptEvent {
+    index: usize,
+    is_user: bool,
+    is_assistant: bool,
+    text: String,
 }
 
 fn parse_gemini_transcript(raw: &str) -> Result<GeminiTranscriptSnapshot> {
@@ -185,24 +306,59 @@ fn parse_gemini_transcript(raw: &str) -> Result<GeminiTranscriptSnapshot> {
         .with_context(|| "failed to parse Gemini transcript JSON".to_string())?;
     let mut cli_session_id = session_id_from_value(&value);
     let messages = gemini_message_values(&value);
-    let mut final_output = None;
+    let mut events = Vec::new();
 
-    for message in messages {
+    for (index, message) in messages.into_iter().enumerate() {
         if let Some(message_session_id) = session_id_from_value(message) {
             cli_session_id = Some(message_session_id);
         }
-        if is_gemini_assistant_message(message)
-            && let Some(text) = gemini_message_text(message)
-            && !text.trim().is_empty()
-        {
-            final_output = Some(text);
+        let Some(text) = gemini_message_text(message) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
         }
+        events.push(GeminiTranscriptEvent {
+            index,
+            is_user: is_gemini_user_message(message),
+            is_assistant: is_gemini_assistant_message(message),
+            text,
+        });
     }
 
     Ok(GeminiTranscriptSnapshot {
         cli_session_id,
-        final_output,
+        events,
     })
+}
+
+fn gemini_source_key(path: &Path, index: usize, text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    format!("gemini:{}:{index}:{hex}", path.display())
+}
+
+fn gemini_message_count(path: &Path) -> Result<u64> {
+    let raw = std::fs::read_to_string(path)?;
+    let value: Value = serde_json::from_str(&raw)?;
+    Ok(gemini_message_values(&value).len() as u64)
+}
+
+fn gemini_existing_source_keys(path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(snapshot) = parse_gemini_transcript(&raw) else {
+        return Vec::new();
+    };
+    snapshot
+        .events
+        .into_iter()
+        .map(|event| gemini_source_key(path, event.index, &event.text))
+        .collect()
 }
 
 fn session_id_from_value(value: &Value) -> Option<String> {
@@ -577,6 +733,18 @@ mod tests {
         fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
     }
 
+    fn seed_pending(turn_id: &str, text: &str) {
+        gemini_runtime()
+            .lock()
+            .expect("gemini runtime")
+            .pending_inputs
+            .push_back(PendingInputOccurrence {
+                turn_id: turn_id.to_string(),
+                normalized_text: normalize_history_text(text),
+                boundary: Some(0),
+            });
+    }
+
     #[test]
     fn poll_reads_final_output_from_gemini_session() {
         let _lock = home_test_lock().lock().expect("home lock");
@@ -591,11 +759,183 @@ mod tests {
         });
         write_session(&transcript, &value);
         let mut state = state_from_init(&test_init("gemini"));
+        seed_pending("turn-a", "hello");
 
         let result = state.poll().expect("poll");
-        assert_eq!(result.final_output.as_deref(), Some("Gemini final reply"));
-        assert_eq!(result.final_output_kind, Some(FinalOutputKind::Bridge));
+        assert_eq!(result.completed_outputs.len(), 1);
+        assert_eq!(result.completed_outputs[0].content, "Gemini final reply");
+        assert!(matches!(
+            &result.completed_outputs[0].attribution,
+            crate::adapter::OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+        ));
         assert!(result.prompt_ready);
+    }
+
+    #[test]
+    fn queued_identical_inputs_bind_in_occurrence_order() {
+        let _lock = home_test_lock().lock().expect("home lock");
+        let home = temp_home("beam-gemini-order");
+        let _guard = set_home(&home);
+        let transcript = session_path(&home);
+        write_session(
+            &transcript,
+            &serde_json::json!({
+                "context": [
+                    {"role": "user", "parts": [{"text": "same ask"}]},
+                    {"role": "model", "parts": [{"text": "same answer"}]},
+                    {"role": "user", "parts": [{"text": "same ask"}]},
+                    {"role": "model", "parts": [{"text": "same answer"}]},
+                ]
+            }),
+        );
+        let mut state = state_from_init(&test_init("gemini"));
+        seed_pending("turn-a", "same ask");
+        seed_pending("turn-b", "same ask");
+
+        let result = state.poll().expect("poll");
+        assert_eq!(result.completed_outputs.len(), 2);
+        assert_eq!(result.completed_outputs[0].content, "same answer");
+        assert_eq!(result.completed_outputs[1].content, "same answer");
+        assert!(matches!(
+            &result.completed_outputs[0].attribution,
+            crate::adapter::OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+        ));
+        assert!(matches!(
+            &result.completed_outputs[1].attribution,
+            crate::adapter::OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-b"
+        ));
+    }
+
+    #[test]
+    fn replayed_message_source_is_suppressed() {
+        let _lock = home_test_lock().lock().expect("home lock");
+        let home = temp_home("beam-gemini-replay");
+        let _guard = set_home(&home);
+        let transcript = session_path(&home);
+        write_session(
+            &transcript,
+            &serde_json::json!({
+                "context": [
+                    {"role": "user", "parts": [{"text": "ask"}]},
+                    {"role": "model", "parts": [{"text": "answer"}]},
+                ]
+            }),
+        );
+        let mut state = state_from_init(&test_init("gemini"));
+        seed_pending("turn-a", "ask");
+
+        assert_eq!(state.poll().expect("first poll").completed_outputs.len(), 1);
+        gemini_runtime()
+            .lock()
+            .expect("gemini runtime")
+            .transcript_offset = 0;
+        assert!(
+            state
+                .poll()
+                .expect("replay poll")
+                .completed_outputs
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn adopted_unmatched_user_event_stays_local() {
+        let _lock = home_test_lock().lock().expect("home lock");
+        let home = temp_home("beam-gemini-adopt");
+        let _guard = set_home(&home);
+        let transcript = session_path(&home);
+        write_session(
+            &transcript,
+            &serde_json::json!({
+                "context": [
+                    {"role": "user", "parts": [{"text": "local ask"}]},
+                    {"role": "model", "parts": [{"text": "local answer"}]},
+                ]
+            }),
+        );
+        let init = InitConfig {
+            adopted_from: Some(beam_core::AdoptedFrom {
+                backend_kind: Default::default(),
+                tmux_target: None,
+                zellij_session: None,
+                zellij_pane_id: None,
+                herdr_workspace_id: None,
+                herdr_pane_id: None,
+                original_cli_pid: 1,
+                session_id: None,
+                cli_id: Some("gemini".to_string()),
+                cwd: ".".to_string(),
+                pane_cols: None,
+                pane_rows: None,
+            }),
+            ..test_init("gemini")
+        };
+        let mut state = state_from_init(&init);
+
+        let result = state.poll().expect("poll");
+        assert_eq!(result.completed_outputs.len(), 1);
+        assert!(matches!(
+            &result.completed_outputs[0].attribution,
+            crate::adapter::OutputAttribution::Local { .. }
+        ));
+        assert_eq!(
+            result.completed_outputs[0].user_text.as_deref(),
+            Some("local ask")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn context_write_binds_following_assistant_final() {
+        let _lock = home_test_lock().lock().expect("home lock");
+        let home = temp_home("beam-gemini-context");
+        let _guard = set_home(&home);
+        let transcript = session_path(&home);
+        write_session(&transcript, &serde_json::json!({ "context": [] }));
+        let mut state = state_from_init(&test_init("gemini"));
+        let backend = RecordingBackend::new(
+            transcript.clone(),
+            true,
+            Some("Gemini bound reply".to_string()),
+        );
+        let context = TurnInputContext {
+            turn_id: "turn-a".to_string(),
+            context_path: None,
+        };
+
+        let submit = state
+            .write_input_with_context(&backend, "hello gemini", &context)
+            .await
+            .expect("context write");
+        assert!(submit.submitted);
+        assert_eq!(
+            gemini_runtime()
+                .lock()
+                .expect("gemini runtime")
+                .pending_inputs
+                .len(),
+            1
+        );
+
+        let poll = state.poll().expect("poll");
+        assert_eq!(poll.completed_outputs.len(), 1);
+        assert_eq!(poll.completed_outputs[0].content, "Gemini bound reply");
+        assert!(matches!(
+            &poll.completed_outputs[0].attribution,
+            crate::adapter::OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+        ));
+
+        let submit = state
+            .write_input(&backend, "legacy gemini")
+            .await
+            .expect("legacy write");
+        assert!(submit.submitted);
+        assert!(
+            gemini_runtime()
+                .lock()
+                .expect("gemini runtime")
+                .pending_inputs
+                .is_empty()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

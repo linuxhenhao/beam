@@ -1,3 +1,4 @@
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -7,8 +8,10 @@ use beam_core::{FinalOutputKind, InitConfig};
 use serde_json::Value;
 
 use crate::adapter::{
-    Adapter, PollResult, SpawnSpec, SubmitResult, TranscriptCursor, drain_jsonl, file_size,
-    is_uuid_like, normalize_history_text, realpath_cwd,
+    Adapter, PendingInputOccurrence, PollResult, SpawnSpec, SubmitResult, TranscriptCursor,
+    TurnBinding, TurnInputContext, completed_output_for_binding, drain_jsonl, file_size,
+    is_uuid_like, normalize_history_text, push_pending_input, realpath_cwd,
+    take_matching_pending_input, transcript_source_key,
 };
 use crate::backend::SessionBackend;
 use crate::composer::{BOXED_COMPOSER, confirm_typed_submit, sample_draft_fgs};
@@ -23,6 +26,10 @@ pub(crate) struct GrokState {
     cli_session_id: Option<String>,
     cursor: TranscriptCursor,
     turn_text: String,
+    adopt_mode: bool,
+    pending_inputs: VecDeque<PendingInputOccurrence>,
+    active_bindings: VecDeque<TurnBinding>,
+    emitted_output_sources: HashSet<String>,
 }
 
 fn grok_home_dir() -> PathBuf {
@@ -57,6 +64,10 @@ fn state_from_init(init: &InitConfig) -> GrokState {
         cli_session_id: assigned_cli_session_id(init),
         cursor: TranscriptCursor::new(),
         turn_text: String::new(),
+        adopt_mode: init.adopted_from.is_some(),
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
     }
 }
 
@@ -97,6 +108,140 @@ impl Adapter for GrokState {
         &mut self,
         backend: &dyn SessionBackend,
         content: &str,
+    ) -> Result<SubmitResult> {
+        self.submit_input(backend, content, None).await
+    }
+
+    async fn write_input_with_context(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: &TurnInputContext,
+    ) -> Result<SubmitResult> {
+        self.submit_input(backend, content, Some(context)).await
+    }
+
+    fn poll(&mut self) -> Result<PollResult> {
+        let Some(path) = resolve_transcript_path(self) else {
+            return Ok(PollResult {
+                cli_session_id: self.cli_session_id.clone(),
+                ..Default::default()
+            });
+        };
+
+        let lines = self.cursor.drain_with_offsets(&path)?;
+        update_state_for_path(self, &path);
+
+        let mut result = PollResult {
+            cli_session_id: self.cli_session_id.clone(),
+            ..Default::default()
+        };
+
+        let mut legacy_final: Option<String> = None;
+        let mut saw_user_event = false;
+        for line in &lines {
+            let Ok(value) = serde_json::from_str::<Value>(&line.text) else {
+                continue;
+            };
+            if let Some(session_id) = session_id_from_event(&value)
+                && self
+                    .cli_session_id
+                    .as_deref()
+                    .is_none_or(|known| known == session_id)
+            {
+                self.cli_session_id = Some(session_id);
+                result.cli_session_id = self.cli_session_id.clone();
+            }
+            match update_kind(&value) {
+                Some("user_message_chunk") => {
+                    self.cursor.reset_dedupe();
+                    self.turn_text.clear();
+                    let Some(text) = chunk_text(&value).filter(|text| !text.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    let source_key = grok_source_key(&path, line.offset, &line.text);
+                    if !self.emitted_output_sources.insert(source_key) {
+                        continue;
+                    }
+                    saw_user_event = true;
+                    let normalized = normalize_history_text(text);
+                    let normalized = extract_user_message(&normalized)
+                        .map(|inner| normalize_history_text(&inner))
+                        .unwrap_or(normalized);
+                    let binding = match take_matching_pending_input(
+                        &mut self.pending_inputs,
+                        &normalized,
+                        line.offset,
+                    ) {
+                        Some(occurrence) => TurnBinding::Bound {
+                            turn_id: occurrence.turn_id,
+                        },
+                        None if self.adopt_mode => TurnBinding::Local {
+                            user_text: Some(text.to_string()),
+                        },
+                        None => TurnBinding::Unattributed {
+                            reason: "grok user event did not match a submitted turn".to_string(),
+                        },
+                    };
+                    self.active_bindings.push_back(binding);
+                }
+                Some("agent_message_chunk") => {
+                    if let Some(text) = chunk_text(&value) {
+                        self.turn_text = text.to_string();
+                    }
+                }
+                Some("turn_completed") => {
+                    let reason = stop_reason(&value).unwrap_or_default();
+                    let text = self.turn_text.trim().to_string();
+                    self.turn_text.clear();
+                    if !matches!(reason, "end_turn" | "stop") || text.is_empty() {
+                        continue;
+                    }
+                    let source_key = grok_source_key(&path, line.offset, &line.text);
+                    if self.emitted_output_sources.contains(&source_key) {
+                        self.active_bindings.pop_front();
+                        continue;
+                    }
+                    let binding = match self.active_bindings.pop_front() {
+                        Some(binding) => Some(binding),
+                        None if self.adopt_mode => Some(TurnBinding::Local { user_text: None }),
+                        None if !saw_user_event => None,
+                        None => Some(TurnBinding::Unattributed {
+                            reason: "grok final had no preceding user event".to_string(),
+                        }),
+                    };
+                    if let Some(binding) = binding {
+                        self.emitted_output_sources.insert(source_key.clone());
+                        result
+                            .completed_outputs
+                            .push(completed_output_for_binding(text, binding, source_key));
+                    } else {
+                        legacy_final = Some(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(text) = legacy_final
+            && let Some(emitted) = self.cursor.emit_if_new(&text)
+        {
+            result.final_output = Some(emitted);
+            result.final_output_kind = Some(FinalOutputKind::Bridge);
+        }
+        result.prompt_ready = !result.completed_outputs.is_empty() || result.final_output.is_some();
+
+        Ok(result)
+    }
+}
+
+impl GrokState {
+    async fn submit_input(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: Option<&TurnInputContext>,
     ) -> Result<SubmitResult> {
         let base_size = resolve_transcript_path(self)
             .as_ref()
@@ -140,6 +285,16 @@ impl Adapter for GrokState {
             if let Some(path) = resolve_transcript_path(self) {
                 update_state_for_path(self, &path);
             }
+            if let Some(context) = context {
+                push_pending_input(
+                    &mut self.pending_inputs,
+                    PendingInputOccurrence {
+                        turn_id: context.turn_id.clone(),
+                        normalized_text: normalize_history_text(content),
+                        boundary: Some(base_size),
+                    },
+                );
+            }
             return Ok(SubmitResult {
                 submitted: true,
                 cli_session_id: self.cli_session_id.clone(),
@@ -152,71 +307,13 @@ impl Adapter for GrokState {
             failure_reason: Some("Grok did not accept the input".to_string()),
         })
     }
+}
 
-    fn poll(&mut self) -> Result<PollResult> {
-        let Some(path) = resolve_transcript_path(self) else {
-            return Ok(PollResult {
-                cli_session_id: self.cli_session_id.clone(),
-                ..Default::default()
-            });
-        };
-
-        let lines = self.cursor.drain(&path)?;
-        update_state_for_path(self, &path);
-
-        let mut result = PollResult {
-            cli_session_id: self.cli_session_id.clone(),
-            ..Default::default()
-        };
-
-        let mut final_text: Option<String> = None;
-        for line in &lines {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if let Some(session_id) = session_id_from_event(&value)
-                && self
-                    .cli_session_id
-                    .as_deref()
-                    .is_none_or(|known| known == session_id)
-            {
-                self.cli_session_id = Some(session_id);
-                result.cli_session_id = self.cli_session_id.clone();
-            }
-            match update_kind(&value) {
-                Some("user_message_chunk") => {
-                    self.cursor.reset_dedupe();
-                    self.turn_text.clear();
-                }
-                Some("agent_message_chunk") => {
-                    if let Some(text) = chunk_text(&value) {
-                        self.turn_text = text.to_string();
-                    }
-                }
-                Some("turn_completed") => {
-                    let reason = stop_reason(&value).unwrap_or_default();
-                    if matches!(reason, "end_turn" | "stop") {
-                        let text = self.turn_text.trim().to_string();
-                        if !text.is_empty() {
-                            final_text = Some(text);
-                        }
-                    }
-                    self.turn_text.clear();
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(text) = final_text
-            && let Some(emitted) = self.cursor.emit_if_new(&text)
-        {
-            result.final_output = Some(emitted);
-            result.final_output_kind = Some(FinalOutputKind::Bridge);
-            result.prompt_ready = true;
-        }
-
-        Ok(result)
-    }
+/// Grok events carry a constant `timestamp` in tests and may repeat it in real
+/// transcripts, so include the byte offset: identical A/B chunks must remain
+/// distinct occurrences.
+fn grok_source_key(path: &Path, offset: u64, raw: &str) -> String {
+    format!("{}@{}", transcript_source_key(path, offset, raw), offset)
 }
 
 fn update_state_for_path(state: &mut GrokState, path: &Path) {

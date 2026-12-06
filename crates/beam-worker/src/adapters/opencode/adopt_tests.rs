@@ -29,6 +29,9 @@ fn adopted_pid_alive_without_session_mapping_returns_ambiguous() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: Some(std::process::id()),
     };
     let resolution = current_source(&state);
@@ -72,6 +75,9 @@ fn adopted_pid_dead_returns_not_found() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: Some(dead_pid),
     };
     let resolution = current_source(&state);
@@ -105,6 +111,9 @@ fn expected_session_id_overrides_adopted_pid_filter() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: Some(std::process::id()),
     };
     let resolution = current_source(&state);
@@ -134,6 +143,9 @@ fn adopted_pid_alive_no_candidates_returns_not_found() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: Some(std::process::id()),
     };
     let resolution = current_source(&state);
@@ -195,6 +207,9 @@ async fn adopted_pid_alive_screen_disambiguation_still_works_in_write_input() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: Some(std::process::id()),
     };
     let backend = RecordingBackend::new(db_path.clone(), true, 2001)
@@ -266,6 +281,9 @@ async fn adopted_pid_alive_weak_screen_match_stays_ambiguous() {
         cli_session_id: None,
         transcript_offset: 0,
         emitted_final_text: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
         adopted_pid: Some(std::process::id()),
     };
     let backend = RecordingBackend::new(db_path.clone(), false, 2001)

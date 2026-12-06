@@ -1,3 +1,4 @@
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,9 @@ use beam_core::{FinalOutputKind, InitConfig};
 use serde_json::Value;
 
 use crate::adapter::{
-    Adapter, PollResult, SpawnSpec, SubmitResult, TranscriptCursor, confirm_submit_loop, file_size,
+    Adapter, PendingInputOccurrence, PollResult, SpawnSpec, SubmitResult, TranscriptCursor,
+    TurnBinding, TurnInputContext, completed_output_for_binding, confirm_submit_loop, file_size,
+    normalize_history_text, push_pending_input, take_matching_pending_input, transcript_source_key,
 };
 use crate::backend::SessionBackend;
 
@@ -20,6 +23,10 @@ pub(crate) struct AntigravityState {
     history_path: PathBuf,
     cli_session_id: Option<String>,
     cursor: TranscriptCursor,
+    adopt_mode: bool,
+    pending_inputs: VecDeque<PendingInputOccurrence>,
+    active_bindings: VecDeque<TurnBinding>,
+    emitted_output_sources: HashSet<String>,
 }
 
 fn state_from_init(init: &InitConfig) -> AntigravityState {
@@ -29,6 +36,10 @@ fn state_from_init(init: &InitConfig) -> AntigravityState {
         history_path,
         cli_session_id: init.cli_session_id.clone(),
         cursor: TranscriptCursor::new(),
+        adopt_mode: init.adopted_from.is_some(),
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
     }
 }
 
@@ -56,6 +67,124 @@ impl Adapter for AntigravityState {
         backend: &dyn SessionBackend,
         content: &str,
     ) -> Result<SubmitResult> {
+        self.submit_input(backend, content, None).await
+    }
+
+    async fn write_input_with_context(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: &TurnInputContext,
+    ) -> Result<SubmitResult> {
+        self.submit_input(backend, content, Some(context)).await
+    }
+
+    fn poll(&mut self) -> Result<PollResult> {
+        let path = self.history_path.clone();
+        let lines = self.cursor.drain_with_offsets(&path)?;
+
+        let mut result = PollResult {
+            cli_session_id: self.cli_session_id.clone(),
+            ..Default::default()
+        };
+
+        let mut legacy_final: Option<String> = None;
+        let mut saw_user_event = false;
+        for line in &lines {
+            let Ok(value) = serde_json::from_str::<Value>(&line.text) else {
+                continue;
+            };
+            let Some(role) = value.get("role").and_then(Value::as_str) else {
+                continue;
+            };
+            match role {
+                "user" => {
+                    let Some(text) = value
+                        .get("display")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    let source_key = agy_source_key(&path, line.offset, &line.text);
+                    if !self.emitted_output_sources.insert(source_key) {
+                        continue;
+                    }
+                    saw_user_event = true;
+                    let normalized = normalize_history_text(text);
+                    let binding = match take_matching_pending_input(
+                        &mut self.pending_inputs,
+                        &normalized,
+                        line.offset,
+                    ) {
+                        Some(occurrence) => TurnBinding::Bound {
+                            turn_id: occurrence.turn_id,
+                        },
+                        None if self.adopt_mode => TurnBinding::Local {
+                            user_text: Some(text.to_string()),
+                        },
+                        None => TurnBinding::Unattributed {
+                            reason: "antigravity user event did not match a submitted turn"
+                                .to_string(),
+                        },
+                    };
+                    self.active_bindings.push_back(binding);
+                }
+                "model" => {
+                    let Some(text) = value
+                        .get("display")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    let source_key = agy_source_key(&path, line.offset, &line.text);
+                    if self.emitted_output_sources.contains(&source_key) {
+                        self.active_bindings.pop_front();
+                        continue;
+                    }
+                    let binding = match self.active_bindings.pop_front() {
+                        Some(binding) => Some(binding),
+                        None if self.adopt_mode => Some(TurnBinding::Local { user_text: None }),
+                        None if !saw_user_event => None,
+                        None => Some(TurnBinding::Unattributed {
+                            reason: "antigravity final had no preceding user event".to_string(),
+                        }),
+                    };
+                    if let Some(binding) = binding {
+                        self.emitted_output_sources.insert(source_key.clone());
+                        result.completed_outputs.push(completed_output_for_binding(
+                            text.to_string(),
+                            binding,
+                            source_key,
+                        ));
+                    } else {
+                        legacy_final = Some(text.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(text) = legacy_final
+            && let Some(emitted) = self.cursor.emit_if_new(&text)
+        {
+            result.final_output = Some(emitted);
+            result.final_output_kind = Some(FinalOutputKind::Bridge);
+        }
+        result.prompt_ready = !result.completed_outputs.is_empty() || result.final_output.is_some();
+
+        Ok(result)
+    }
+}
+
+impl AntigravityState {
+    async fn submit_input(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: Option<&TurnInputContext>,
+    ) -> Result<SubmitResult> {
         let base_byte = file_size(&self.history_path);
 
         let lines: Vec<&str> = content.split('\n').collect();
@@ -76,6 +205,16 @@ impl Adapter for AntigravityState {
             confirmed = confirm()?;
         }
         if confirmed {
+            if let Some(context) = context {
+                push_pending_input(
+                    &mut self.pending_inputs,
+                    PendingInputOccurrence {
+                        turn_id: context.turn_id.clone(),
+                        normalized_text: normalize_history_text(content),
+                        boundary: Some(base_byte),
+                    },
+                );
+            }
             return Ok(SubmitResult {
                 submitted: true,
                 cli_session_id: self.cli_session_id.clone(),
@@ -88,35 +227,10 @@ impl Adapter for AntigravityState {
             failure_reason: Some("Antigravity history did not confirm submit".to_string()),
         })
     }
+}
 
-    fn poll(&mut self) -> Result<PollResult> {
-        let path = self.history_path.clone();
-        let lines = self.cursor.drain(&path)?;
-
-        let mut result = PollResult {
-            cli_session_id: self.cli_session_id.clone(),
-            ..Default::default()
-        };
-
-        for line in &lines {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            let Some(role) = value.get("role").and_then(Value::as_str) else {
-                continue;
-            };
-            if role == "model"
-                && let Some(text) = value.get("display").and_then(Value::as_str)
-                && let Some(emitted) = self.cursor.emit_if_new(text)
-            {
-                result.final_output = Some(emitted);
-                result.final_output_kind = Some(FinalOutputKind::Bridge);
-                result.prompt_ready = true;
-            }
-        }
-
-        Ok(result)
-    }
+fn agy_source_key(path: &Path, offset: u64, raw: &str) -> String {
+    format!("{}@{}", transcript_source_key(path, offset, raw), offset)
 }
 
 fn agy_history_match(history_path: &Path, from_byte: u64, expected_text: &str) -> Result<bool> {
@@ -151,9 +265,11 @@ fn patched_json_escape(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
     use crate::adapter::test_support::{home_test_lock, set_home, temp_home, test_init};
+    use crate::adapter::{OutputAttribution, PendingInputOccurrence, TurnInputContext};
     use std::fs::{self, create_dir_all};
 
     fn agy_init() -> InitConfig {
@@ -180,6 +296,11 @@ mod tests {
         let _guard = set_home(&home);
         let init = agy_init();
         let mut state = state_from_init(&init);
+        state.pending_inputs.push_back(PendingInputOccurrence {
+            turn_id: "turn-a".to_string(),
+            normalized_text: normalize_history_text("ignore"),
+            boundary: Some(0),
+        });
         write_history(
             &state.history_path,
             &[
@@ -189,12 +310,16 @@ mod tests {
         );
 
         let first = state.poll().unwrap();
-        assert_eq!(first.final_output.as_deref(), Some("first"));
-        assert_eq!(first.final_output_kind, Some(FinalOutputKind::Bridge));
+        assert_eq!(first.completed_outputs.len(), 1);
+        assert_eq!(first.completed_outputs[0].content, "first");
+        assert!(matches!(
+            &first.completed_outputs[0].attribution,
+            OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+        ));
         assert!(first.prompt_ready);
 
         let second = state.poll().unwrap();
-        assert!(second.final_output.is_none());
+        assert!(second.completed_outputs.is_empty());
         assert!(!second.prompt_ready);
     }
 
@@ -207,6 +332,11 @@ mod tests {
         let _guard = set_home(&home);
         let init = agy_init();
         let mut state = state_from_init(&init);
+        state.pending_inputs.push_back(PendingInputOccurrence {
+            turn_id: "turn-a".to_string(),
+            normalized_text: normalize_history_text("noise"),
+            boundary: Some(0),
+        });
         write_history(
             &state.history_path,
             &[
@@ -216,7 +346,8 @@ mod tests {
         );
 
         let first = state.poll().unwrap();
-        assert_eq!(first.final_output.as_deref(), Some("first"));
+        assert_eq!(first.completed_outputs.len(), 1);
+        assert_eq!(first.completed_outputs[0].content, "first");
 
         write_history(
             &state.history_path,
@@ -224,5 +355,222 @@ mod tests {
         );
         let second = state.poll().unwrap();
         assert_eq!(second.final_output.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn queued_identical_inputs_bind_in_occurrence_order() {
+        let _lock = home_test_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let home = temp_home("beam-agy-attribution");
+        let _guard = set_home(&home);
+        let init = agy_init();
+        let mut state = state_from_init(&init);
+        write_history(
+            &state.history_path,
+            &[
+                r#"{"role":"user","display":"same ask"}"#,
+                r#"{"role":"model","display":"same answer"}"#,
+                r#"{"role":"user","display":"same ask"}"#,
+                r#"{"role":"model","display":"same answer"}"#,
+            ],
+        );
+        state.pending_inputs = VecDeque::from([
+            PendingInputOccurrence {
+                turn_id: "turn-a".to_string(),
+                normalized_text: normalize_history_text("same ask"),
+                boundary: Some(0),
+            },
+            PendingInputOccurrence {
+                turn_id: "turn-b".to_string(),
+                normalized_text: normalize_history_text("same ask"),
+                boundary: Some(0),
+            },
+        ]);
+
+        let result = state.poll().unwrap();
+        assert_eq!(result.completed_outputs.len(), 2);
+        assert_eq!(result.completed_outputs[0].content, "same answer");
+        assert_eq!(result.completed_outputs[1].content, "same answer");
+        assert!(matches!(
+            &result.completed_outputs[0].attribution,
+            OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-a"
+        ));
+        assert!(matches!(
+            &result.completed_outputs[1].attribution,
+            OutputAttribution::Bound { turn_id, .. } if turn_id == "turn-b"
+        ));
+    }
+
+    #[test]
+    fn replayed_final_source_is_suppressed() {
+        let _lock = home_test_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let home = temp_home("beam-agy-replay");
+        let _guard = set_home(&home);
+        let init = agy_init();
+        let mut state = state_from_init(&init);
+        write_history(
+            &state.history_path,
+            &[
+                r#"{"role":"user","display":"ask"}"#,
+                r#"{"role":"model","display":"answer"}"#,
+            ],
+        );
+        state.pending_inputs.push_back(PendingInputOccurrence {
+            turn_id: "turn-a".to_string(),
+            normalized_text: normalize_history_text("ask"),
+            boundary: Some(0),
+        });
+
+        assert_eq!(state.poll().unwrap().completed_outputs.len(), 1);
+        state.cursor.skip_to(0);
+        assert!(state.poll().unwrap().completed_outputs.is_empty());
+    }
+
+    #[test]
+    fn adopt_unmatched_user_event_stays_local() {
+        let _lock = home_test_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let home = temp_home("beam-agy-adopt");
+        let _guard = set_home(&home);
+        let init = InitConfig {
+            adopted_from: Some(beam_core::AdoptedFrom {
+                backend_kind: Default::default(),
+                tmux_target: None,
+                zellij_session: None,
+                zellij_pane_id: None,
+                herdr_workspace_id: None,
+                herdr_pane_id: None,
+                original_cli_pid: 1,
+                session_id: None,
+                cli_id: Some("antigravity".to_string()),
+                cwd: ".".to_string(),
+                pane_cols: None,
+                pane_rows: None,
+            }),
+            ..agy_init()
+        };
+        let mut state = state_from_init(&init);
+        write_history(
+            &state.history_path,
+            &[
+                r#"{"role":"user","display":"local ask"}"#,
+                r#"{"role":"model","display":"local answer"}"#,
+            ],
+        );
+
+        let result = state.poll().unwrap();
+        assert_eq!(result.completed_outputs.len(), 1);
+        assert!(matches!(
+            &result.completed_outputs[0].attribution,
+            OutputAttribution::Local { .. }
+        ));
+        assert_eq!(
+            result.completed_outputs[0].user_text.as_deref(),
+            Some("local ask")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn context_write_records_pending_occurrence() {
+        let _lock = home_test_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let home = temp_home("beam-agy-context");
+        let _guard = set_home(&home);
+        let init = agy_init();
+        let mut state = state_from_init(&init);
+        write_history(&state.history_path, &[]);
+        let backend = AgySubmitBackend {
+            history_path: state.history_path.clone(),
+        };
+        let context = TurnInputContext {
+            turn_id: "turn-a".to_string(),
+            context_path: None,
+        };
+
+        let submit = state
+            .write_input_with_context(&backend, "hello agy", &context)
+            .await
+            .expect("context write");
+        assert!(submit.submitted);
+        assert_eq!(state.pending_inputs.len(), 1);
+        assert_eq!(state.pending_inputs[0].turn_id, "turn-a");
+
+        let submit = state
+            .write_input(&backend, "hello agy")
+            .await
+            .expect("legacy write");
+        assert!(submit.submitted);
+        assert_eq!(state.pending_inputs.len(), 1);
+    }
+
+    struct AgySubmitBackend {
+        history_path: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::SessionBackend for AgySubmitBackend {
+        async fn spawn(
+            &self,
+            _bin: &str,
+            _args: &[String],
+            _opts: crate::backend::SpawnOpts,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn send_text(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn send_enter(&self) -> Result<()> {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.history_path)?;
+            writeln!(file, "{{\"role\":\"user\",\"display\":\"hello agy\"}}")?;
+            Ok(())
+        }
+        async fn send_special_keys(&self, _keys: &[String]) -> Result<()> {
+            Ok(())
+        }
+        async fn paste_text(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn write_raw(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn raw_input(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn capture_viewport(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn capture_current_screen(&self) -> Result<String> {
+            self.capture_viewport().await
+        }
+        async fn is_alive(&self) -> Result<bool> {
+            Ok(true)
+        }
+        async fn child_pid(&self) -> Result<Option<u32>> {
+            Ok(None)
+        }
+        async fn kill(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn destroy_session(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn cursor_position(&self) -> Result<Option<(u16, u16)>> {
+            Ok(None)
+        }
+        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<String> {
+            let (tx, rx) = tokio::sync::broadcast::channel(1);
+            drop(tx);
+            rx
+        }
     }
 }

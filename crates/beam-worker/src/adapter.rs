@@ -215,6 +215,7 @@ impl TranscriptCursor {
 
     /// Read complete lines appended since the last call. Resets offset, tail
     /// and dedupe state automatically when the file was truncated.
+    #[allow(dead_code)] // Used by adapter unit tests and future text-only adapters.
     pub fn drain(&mut self, path: &Path) -> Result<Vec<String>> {
         Ok(self
             .drain_with_offsets(path)?
