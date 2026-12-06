@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{backend_kind::BackendKind, config::ScreenAnalyzerConfig, session::AdoptedFrom};
+use crate::{
+    backend_kind::BackendKind, config::ScreenAnalyzerConfig, session::AdoptedFrom, turn::TurnOrigin,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -130,23 +132,55 @@ pub struct InitConfig {
     /// worker emits is wrapped with this value.
     #[serde(default)]
     pub worker_generation: u64,
+    /// Frozen strict-attribution gate copied from the session at spawn time.
+    /// When true, unattributed adapter output is diagnostic-only.
+    #[serde(default)]
+    pub strict_turn_attribution: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonToWorker {
     Init(Box<InitConfig>),
-    Message { content: String, turn_id: String },
-    RawInput { content: String, turn_id: String },
+    Message {
+        content: String,
+        turn_id: String,
+        /// Originating turn class, used by adapters that bind input
+        /// occurrences. Older daemons omit it.
+        #[serde(default = "default_turn_origin")]
+        origin: TurnOrigin,
+    },
+    RawInput {
+        content: String,
+        turn_id: String,
+    },
     Close,
     Restart,
-    SetDisplayMode { mode: DisplayMode },
-    TermAction { key: TermActionKey },
-    SpecialKeys { keys: Vec<String> },
-    TuiKeys { keys: Vec<String>, is_final: bool },
-    TuiTextInput { keys: Vec<String>, text: String },
+    SetDisplayMode {
+        mode: DisplayMode,
+    },
+    TermAction {
+        key: TermActionKey,
+    },
+    SpecialKeys {
+        keys: Vec<String>,
+    },
+    TuiKeys {
+        keys: Vec<String>,
+        is_final: bool,
+    },
+    TuiTextInput {
+        keys: Vec<String>,
+        text: String,
+    },
     RefreshScreen,
-    SetTranscriptSource { cli_session_id: String },
+    SetTranscriptSource {
+        cli_session_id: String,
+    },
+}
+
+fn default_turn_origin() -> TurnOrigin {
+    TurnOrigin::LocalApi
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

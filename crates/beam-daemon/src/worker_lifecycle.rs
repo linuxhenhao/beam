@@ -886,6 +886,7 @@ pub(crate) fn build_init_from_session(
         model: session.model.clone(),
         locale: session.locale.clone(),
         resume_session_id: session.resume_session_id.clone(),
+        strict_turn_attribution: session.strict_turn_attribution,
     })
 }
 pub(crate) async fn send_worker_message(

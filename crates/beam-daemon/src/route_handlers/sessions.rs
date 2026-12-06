@@ -20,6 +20,7 @@ pub(crate) async fn create_session(
     let session_id = Uuid::new_v4().to_string();
     let session = Session {
         worker_generation: 0,
+        strict_turn_attribution: beam_core::cli_specs::supports_turn_attribution(&req.cli_id),
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -122,6 +123,7 @@ pub(crate) async fn create_session(
         model: None,
         locale: None,
         resume_session_id: None,
+        strict_turn_attribution: session.strict_turn_attribution,
     };
 
     spawn_worker(state.clone(), session.clone(), init)

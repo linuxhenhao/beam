@@ -108,10 +108,47 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         for spec in beam_core::cli_specs::CLI_SPECS {
+            let init = test_init(spec.cli_id);
+            let adapter = create_adapter(&init).unwrap_or_else(|err| {
+                panic!(
+                    "CLI_SPECS entry {} has no adapter factory: {err}",
+                    spec.cli_id
+                )
+            });
+            let spawn = adapter.build_spawn_spec(&init);
             assert!(
-                create_adapter(&test_init(spec.cli_id)).is_ok(),
-                "CLI_SPECS entry {} has no adapter factory",
+                !spawn.bin.trim().is_empty(),
+                "CLI_SPECS entry {} built an empty spawn binary",
                 spec.cli_id
+            );
+        }
+    }
+
+    #[test]
+    fn turn_attribution_capability_is_explicit() {
+        let _lock = home_test_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for cli_id in ["claude-code", "codex", "traex"] {
+            let adapter = create_adapter(&test_init(cli_id)).expect("adapter");
+            assert!(
+                adapter.supports_turn_attribution(),
+                "{cli_id} should support turn attribution"
+            );
+        }
+        for cli_id in [
+            "opencode",
+            "gemini",
+            "coco",
+            "hermes",
+            "antigravity",
+            "kimi",
+            "grok",
+        ] {
+            let adapter = create_adapter(&test_init(cli_id)).expect("adapter");
+            assert!(
+                !adapter.supports_turn_attribution(),
+                "{cli_id} must keep legacy attribution"
             );
         }
     }

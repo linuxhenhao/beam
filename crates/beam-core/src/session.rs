@@ -213,6 +213,12 @@ pub struct Session {
     /// New/restart sessions with no input remain None.
     #[serde(default)]
     pub current_turn_id: Option<String>,
+    /// When true, adapter outputs without a verified turn binding are dropped
+    /// instead of falling back to the session's current turn. Frozen at
+    /// session creation; only adapters with reliable transcript occurrence
+    /// binding should enable it.
+    #[serde(default)]
+    pub strict_turn_attribution: bool,
     /// Monotonic worker generation. Incremented and persisted before a newly
     /// spawned worker is accepted; every IPC event from that worker carries
     /// this generation so events from a replaced worker cannot mutate the
@@ -247,6 +253,10 @@ mod tests {
         assert_eq!(
             session.quote_target_sender_open_id, None,
             "old sessions without the field should default to None"
+        );
+        assert!(
+            !session.strict_turn_attribution,
+            "old sessions without the strict gate must stay lenient"
         );
     }
 

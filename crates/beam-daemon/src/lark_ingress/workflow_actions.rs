@@ -246,6 +246,7 @@ pub(crate) async fn start_workflow_attempt_resume(
     let started_at = Utc::now().timestamp_millis().max(0) as u64;
     let session = Session {
         worker_generation: 0,
+        strict_turn_attribution: beam_core::cli_specs::supports_turn_attribution(&bot.cli_id),
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -344,6 +345,7 @@ pub(crate) async fn start_workflow_attempt_resume(
         model: None,
         locale: None,
         resume_session_id: None,
+        strict_turn_attribution: session.strict_turn_attribution,
     };
     let key = attempt_resume_key(&run_id, &activity_id, &attempt_id);
     let entry = AttemptResumeEntry {

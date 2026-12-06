@@ -162,6 +162,7 @@ pub(crate) async fn create_session_internal(
 ) -> Result<SessionSummary> {
     let session_id = Uuid::new_v4().to_string();
     let prompt_turn_id = (!spec.prompt.is_empty()).then(next_session_turn_id);
+    let strict_turn_attribution = beam_core::cli_specs::supports_turn_attribution(&spec.cli_id);
     // Resolve backend at create time (adopt → bot → daemon default); restore
     // only reads the persisted value.
     let (backend_kind, herdr_session) = crate::backend::resolve_session_backend(
@@ -233,6 +234,7 @@ pub(crate) async fn create_session_internal(
         resume_session_id: None,
         agent_attention: None,
         current_turn_id: prompt_turn_id.clone(),
+        strict_turn_attribution,
     };
     {
         let snapshot = {
@@ -278,6 +280,7 @@ pub(crate) async fn create_session_internal(
         model: None,
         locale: spec.locale,
         resume_session_id: None,
+        strict_turn_attribution,
     };
     spawn_worker(state.clone(), session.clone(), init).await?;
     Ok(SessionSummary::from(&session))

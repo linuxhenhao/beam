@@ -190,6 +190,16 @@ pub fn cli_spec(cli_id: &str) -> Option<&'static CliSpec> {
     CLI_SPECS.iter().find(|spec| spec.cli_id == cli_id)
 }
 
+/// Whether the worker adapter for `cli_id` has a reliable transcript
+/// occurrence model for binding submitted input to completed output.
+///
+/// This is used to freeze `Session.strict_turn_attribution` at session
+/// creation. Keep it in sync with the adapters that override
+/// `Adapter::supports_turn_attribution` in beam-worker.
+pub fn supports_turn_attribution(cli_id: &str) -> bool {
+    matches!(cli_id, "claude-code" | "codex" | "traex")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +229,22 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), CLI_SPECS.len(), "duplicate cli_id in CLI_SPECS");
+    }
+
+    #[test]
+    fn turn_attribution_support_is_limited_to_verified_adapters() {
+        assert!(supports_turn_attribution("claude-code"));
+        assert!(supports_turn_attribution("codex"));
+        assert!(supports_turn_attribution("traex"));
+        for spec in CLI_SPECS {
+            if !matches!(spec.cli_id, "claude-code" | "codex" | "traex") {
+                assert!(
+                    !supports_turn_attribution(spec.cli_id),
+                    "{} must stay on legacy attribution",
+                    spec.cli_id
+                );
+            }
+        }
     }
 
     // The assertions below lock the flags to the behavior that was previously

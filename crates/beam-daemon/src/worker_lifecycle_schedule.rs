@@ -35,6 +35,7 @@ pub(crate) async fn execute_schedule_task(
     };
     let session = Session {
         worker_generation: 0,
+        strict_turn_attribution: beam_core::cli_specs::supports_turn_attribution(&bot.cli_id),
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -122,6 +123,7 @@ pub(crate) async fn execute_schedule_task(
     let msg = DaemonToWorker::Message {
         content: prompt.to_string(),
         turn_id,
+        origin: beam_core::TurnOrigin::Schedule,
     };
     send_worker_message(&state.workers, &session_id, &msg).await?;
     crate::turn_runtime::mark_turn_dispatch(state, turn, beam_core::DispatchState::Submitted)

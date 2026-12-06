@@ -47,6 +47,14 @@ pub async fn run(init: InitConfig) -> Result<()> {
     let session_name = format!("beam-{}", &init.session_id[..8.min(init.session_id.len())]);
     let paths = BeamPaths::discover()?;
     let adapter = Arc::new(Mutex::new(CliAdapter::from_init(&init)?));
+    let supports_turn_attribution = adapter.lock().await.supports_turn_attribution();
+    if init.strict_turn_attribution && !supports_turn_attribution {
+        warn!(
+            session = %init.session_id,
+            adapter = %init.cli_id,
+            "strict turn attribution requested for an unsupported adapter; legacy replies stay active"
+        );
+    }
     // Backend selection: Herdr adopted sessions observe a user pane; Herdr
     // managed sessions spawn into a labeled workspace; everything else keeps
     // the zellij path unchanged.
@@ -160,6 +168,8 @@ pub async fn run(init: InitConfig) -> Result<()> {
     let sample_display_mode = display_mode.clone();
     let sample_usage_limit_tracker = usage_limit_tracker.clone();
     let sample_current_turn_id = current_turn_id.clone();
+    let poll_session_id = init.session_id.clone();
+    let strict_turn_attribution = init.strict_turn_attribution;
     let last_uploaded_hash = Arc::new(Mutex::new(None::<String>));
     let last_broadcast_hash: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sample_last_broadcast_hash = last_broadcast_hash.clone();
@@ -225,14 +235,14 @@ pub async fn run(init: InitConfig) -> Result<()> {
             }
 
             if let Ok(poll) = sample_adapter.lock().await.poll() {
-                if let Some(cli_session_id) = poll.cli_session_id {
+                if let Some(cli_session_id) = poll.cli_session_id.clone() {
                     let _ = send_message(
                         &sample_stdout,
                         &WorkerToDaemon::CliSessionId { cli_session_id },
                     )
                     .await;
                 }
-                if let Some((user_text, assistant_text)) = poll.adopt_preamble {
+                if let Some((user_text, assistant_text)) = poll.adopt_preamble.clone() {
                     let _ = send_message(
                         &sample_stdout,
                         &WorkerToDaemon::AdoptPreamble {
@@ -242,18 +252,14 @@ pub async fn run(init: InitConfig) -> Result<()> {
                     )
                     .await;
                 }
-                if let Some(content) = poll.final_output {
-                    let turn_id = sample_current_turn_id.read().await.clone();
-                    let _ = send_message(
-                        &sample_stdout,
-                        &WorkerToDaemon::FinalOutput {
-                            content,
-                            turn_id,
-                            kind: poll.final_output_kind,
-                            user_text: poll.final_output_user_text,
-                        },
-                    )
-                    .await;
+                let current_turn = sample_current_turn_id.read().await.clone();
+                for message in poll_final_output_messages(
+                    &poll,
+                    &current_turn,
+                    &poll_session_id,
+                    strict_turn_attribution,
+                ) {
+                    let _ = send_message(&sample_stdout, &message).await;
                 }
                 if poll.prompt_ready {
                     let _ = send_message(&sample_stdout, &WorkerToDaemon::PromptReady).await;
@@ -560,15 +566,21 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 .unwrap_or_default()
                 .as_millis() as u64,
         );
-        *current_turn_id.write().await = init
+        let prompt_turn_id = init
             .prompt_turn_id
             .clone()
             .unwrap_or_else(|| Uuid::new_v4().to_string());
+        *current_turn_id.write().await = prompt_turn_id.clone();
         *last_uploaded_hash.lock().await = None;
+        let turn_context = TurnInputContext {
+            turn_id: prompt_turn_id,
+            origin: TurnOrigin::InitialPrompt,
+            context_path: None,
+        };
         let submit = adapter
             .lock()
             .await
-            .write_input(backend.as_ref(), &init.prompt)
+            .write_input_with_context(backend.as_ref(), &init.prompt, &turn_context)
             .await?;
         if let Some(cli_session_id) = submit.cli_session_id {
             send_message(&stdout, &WorkerToDaemon::CliSessionId { cli_session_id }).await?;
@@ -747,7 +759,11 @@ pub async fn run(init: InitConfig) -> Result<()> {
     while let Some(msg) = daemon_msg_rx.recv().await {
         *processing_since.lock().unwrap() = Some((daemon_message_desc(&msg), now_ms()));
         match msg {
-            DaemonToWorker::Message { content, turn_id } => {
+            DaemonToWorker::Message {
+                content,
+                turn_id,
+                origin,
+            } => {
                 info!(session = %init.session_id, %turn_id, "Message received, sending TurnStarted to coordinator");
                 handle_tui_prompt_override(&stdout, &analyzer_runtime).await;
                 let snapshot = latest_raw_screen.read().await.clone();
@@ -760,6 +776,11 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 );
                 *current_turn_id.write().await = turn_id.clone();
                 *last_uploaded_hash.lock().await = None;
+                let turn_context = TurnInputContext {
+                    turn_id: turn_id.clone(),
+                    origin,
+                    context_path: None,
+                };
                 // Notify coordinator: a new turn has started (best-effort).
                 if trigger_tx
                     .send(Trigger::TurnStarted { turn_id })
@@ -771,7 +792,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 let submit = adapter
                     .lock()
                     .await
-                    .write_input(backend.as_ref(), &content)
+                    .write_input_with_context(backend.as_ref(), &content, &turn_context)
                     .await?;
                 if let Some(cli_session_id) = submit.cli_session_id {
                     send_message(&stdout, &WorkerToDaemon::CliSessionId { cli_session_id }).await?;
@@ -940,48 +961,5 @@ fn daemon_message_desc(msg: &DaemonToWorker) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn daemon_message_desc_labels_variants_without_content() {
-        let msg = DaemonToWorker::Message {
-            content: "secret prompt".to_string(),
-            turn_id: "t-1".to_string(),
-        };
-        let desc = daemon_message_desc(&msg);
-        assert!(desc.contains("Message"));
-        assert!(desc.contains("t-1"));
-        assert!(!desc.contains("secret prompt"));
-        assert_eq!(daemon_message_desc(&DaemonToWorker::Close), "Close");
-        assert_eq!(
-            daemon_message_desc(&DaemonToWorker::RefreshScreen),
-            "RefreshScreen"
-        );
-    }
-
-    #[test]
-    fn cli_exit_requires_consecutive_dead_samples() {
-        assert_eq!(CLI_DEAD_CONFIRM_ATTEMPTS, 3);
-        let mut dead = 0;
-        assert!(!should_emit_cli_exit(&mut dead, false));
-        assert_eq!(dead, 1);
-        assert!(!should_emit_cli_exit(&mut dead, false));
-        assert_eq!(dead, 2);
-        assert!(should_emit_cli_exit(&mut dead, false));
-        assert_eq!(dead, 3);
-        assert!(should_emit_cli_exit(&mut dead, false));
-        assert_eq!(dead, 4);
-    }
-
-    #[test]
-    fn cli_exit_counter_resets_on_alive() {
-        let mut dead = 0;
-        assert!(!should_emit_cli_exit(&mut dead, false));
-        assert!(!should_emit_cli_exit(&mut dead, false));
-        assert!(!should_emit_cli_exit(&mut dead, true));
-        assert_eq!(dead, 0);
-        assert!(!should_emit_cli_exit(&mut dead, false));
-        assert_eq!(dead, 1);
-    }
-}
+#[path = "run_loop_tests.rs"]
+mod tests;

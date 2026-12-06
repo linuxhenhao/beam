@@ -14,6 +14,24 @@ fn reported_cli_exit_keeps_session_active() {
     assert!(session.worker_pid.is_none());
 }
 
+#[test]
+fn build_init_preserves_strict_turn_attribution() {
+    let paths = temp_paths("strict-attribution-init");
+    let state = make_state(paths.clone(), HashMap::new());
+    let mut session = make_session("s-strict");
+    session.strict_turn_attribution = true;
+
+    let init =
+        build_init_from_session(&session, &state.config, &state.bots).expect("build init config");
+    assert!(init.strict_turn_attribution);
+
+    session.strict_turn_attribution = false;
+    let init =
+        build_init_from_session(&session, &state.config, &state.bots).expect("build init config");
+    assert!(!init.strict_turn_attribution);
+    maybe_remove_dir(&paths.root().to_path_buf());
+}
+
 #[tokio::test]
 async fn worker_event_admission_requires_the_current_generation() {
     let paths = temp_paths("worker-generation-admission");

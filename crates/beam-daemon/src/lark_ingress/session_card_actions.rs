@@ -439,6 +439,7 @@ async fn handle_retry_last_task(
         &DaemonToWorker::Message {
             content: session_snapshot.1.clone(),
             turn_id,
+            origin: beam_core::TurnOrigin::Lark,
         },
     )
     .await;

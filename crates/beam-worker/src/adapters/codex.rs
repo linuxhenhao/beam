@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, read_dir};
 use std::io::Read;
 use std::io::Seek;
@@ -8,12 +8,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use beam_core::{FinalOutputKind, InitConfig};
+use beam_core::InitConfig;
 use serde_json::Value;
 
 use crate::adapter::{
-    Adapter, PendingTurnKind, PollResult, ResolveOutcome, SpawnSpec, SubmitResult,
-    TranscriptCursor, file_size, is_uuid_like, normalize_history_text,
+    Adapter, PendingInputOccurrence, PollResult, ResolveOutcome, SpawnSpec, SubmitResult,
+    TranscriptCursor, TurnBinding, TurnInputContext, completed_output_for_binding, file_size,
+    is_uuid_like, normalize_history_text, push_pending_input, take_matching_pending_input,
+    transcript_source_key,
 };
 use crate::backend::SessionBackend;
 use crate::composer::{
@@ -101,8 +103,9 @@ pub(crate) struct CodexState {
     adopt_mode: bool,
     adopt_restored_from_metadata: bool,
     adopt_preamble_emitted: bool,
-    pending_remote_user_inputs: VecDeque<String>,
-    active_turn: Option<PendingTurnKind>,
+    pending_inputs: VecDeque<PendingInputOccurrence>,
+    active_bindings: VecDeque<TurnBinding>,
+    emitted_output_sources: HashSet<String>,
 }
 
 fn state_from_init(init: &InitConfig) -> CodexState {
@@ -156,8 +159,9 @@ fn create_state_with_paths(
         adopt_mode: init.adopted_from.is_some(),
         adopt_restored_from_metadata: init.adopt_restored_from_metadata,
         adopt_preamble_emitted: false,
-        pending_remote_user_inputs: VecDeque::new(),
-        active_turn: None,
+        pending_inputs: VecDeque::new(),
+        active_bindings: VecDeque::new(),
+        emitted_output_sources: HashSet::new(),
     }
 }
 
@@ -187,10 +191,143 @@ impl Adapter for CodexState {
         backend: &dyn SessionBackend,
         content: &str,
     ) -> Result<SubmitResult> {
-        if self.adopt_mode {
-            self.pending_remote_user_inputs
-                .push_back(normalize_history_text(content));
+        self.submit_input(backend, content, None).await
+    }
+
+    async fn write_input_with_context(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: &TurnInputContext,
+    ) -> Result<SubmitResult> {
+        self.submit_input(backend, content, Some(context)).await
+    }
+
+    fn poll(&mut self) -> Result<PollResult> {
+        if self.rollout_path.is_none() {
+            if let Some(cli_session_id) = self.cli_session_id.clone() {
+                self.rollout_path =
+                    find_codex_rollout_by_session_id(&self.home_dir, &cli_session_id);
+            }
+            if self.rollout_path.is_none()
+                && let Some(pid) = self.cli_pid
+                && let ResolveOutcome::Found((path, cli_session_id)) =
+                    find_codex_rollout_by_pid(pid, &self.home_dir)
+            {
+                self.rollout_path = Some(path);
+                self.cli_session_id = Some(cli_session_id);
+            }
         }
+
+        let mut result = PollResult {
+            cli_session_id: self.cli_session_id.clone(),
+            ..Default::default()
+        };
+        let Some(path) = self.rollout_path.clone() else {
+            return Ok(result);
+        };
+        if self.adopt_mode && !self.adopt_preamble_emitted {
+            if !self.adopt_restored_from_metadata {
+                result.adopt_preamble = baseline_codex_adopt_preamble(&path)?;
+            }
+            self.cursor.skip_to(file_size(&path));
+            self.adopt_preamble_emitted = true;
+            return Ok(result);
+        }
+        let lines = self.cursor.drain_with_offsets(&path)?;
+        for line in &lines {
+            let Ok(value) = serde_json::from_str::<Value>(&line.text) else {
+                continue;
+            };
+            if value.get("type").and_then(Value::as_str) != Some("response_item") {
+                continue;
+            }
+            let payload = value.get("payload").unwrap_or(&Value::Null);
+            if payload.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            let Some(role) = payload.get("role").and_then(Value::as_str) else {
+                continue;
+            };
+            match role {
+                "user" => {
+                    let text = extract_codex_message_text(payload.get("content"));
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let normalized = normalize_history_text(&text);
+                    let binding = match take_matching_pending_input(
+                        &mut self.pending_inputs,
+                        &normalized,
+                        line.offset,
+                    ) {
+                        Some(occurrence) => TurnBinding::Bound {
+                            turn_id: occurrence.turn_id,
+                        },
+                        None if self.adopt_mode => TurnBinding::Local {
+                            user_text: Some(text),
+                        },
+                        None => TurnBinding::Unattributed {
+                            reason: "codex user event did not match a submitted turn".to_string(),
+                        },
+                    };
+                    // Queued B input can appear before A's final answer, so
+                    // keep occurrences in order and consume the oldest.
+                    self.active_bindings.push_back(binding);
+                }
+                "assistant"
+                    if payload.get("phase").and_then(Value::as_str) == Some("final_answer") =>
+                {
+                    let text = extract_codex_text(payload.get("content"), "output_text");
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let source_key = transcript_source_key(&path, line.offset, &line.text);
+                    if !self.emitted_output_sources.insert(source_key.clone()) {
+                        // A replayed final still belongs to the oldest queued
+                        // occurrence; consume it so a following new turn does
+                        // not bind to the stale slot.
+                        self.active_bindings.pop_front();
+                        continue;
+                    }
+                    let binding = self.active_bindings.pop_front().unwrap_or_else(|| {
+                        if self.adopt_mode {
+                            TurnBinding::Local { user_text: None }
+                        } else {
+                            TurnBinding::Unattributed {
+                                reason: "codex final answer had no preceding user event"
+                                    .to_string(),
+                            }
+                        }
+                    });
+                    result
+                        .completed_outputs
+                        .push(completed_output_for_binding(text, binding, source_key));
+                    result.prompt_ready = true;
+                }
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+
+    fn supports_turn_attribution(&self) -> bool {
+        true
+    }
+
+    fn on_spawned(&mut self, child_pid: Option<u32>) {
+        self.cli_pid = child_pid;
+    }
+}
+
+impl CodexState {
+    async fn submit_input(
+        &mut self,
+        backend: &dyn SessionBackend,
+        content: &str,
+        context: Option<&TurnInputContext>,
+    ) -> Result<SubmitResult> {
+        let boundary = self.rollout_path.as_ref().map(|path| file_size(path));
         // Soft gate: a missing composer only means "type blind", never "fail".
         // A cosmetic restyling of the TUI must not make the session unusable.
         let composer_ready = wait_for_codex_composer(backend).await;
@@ -215,6 +352,16 @@ impl Adapter for CodexState {
         }
         if let Some(cli_session_id) = confirmed_session_id {
             self.cli_session_id = Some(cli_session_id.clone());
+            if let Some(context) = context {
+                push_pending_input(
+                    &mut self.pending_inputs,
+                    PendingInputOccurrence {
+                        turn_id: context.turn_id.clone(),
+                        normalized_text: normalize_history_text(content),
+                        boundary,
+                    },
+                );
+            }
             return Ok(SubmitResult {
                 submitted: true,
                 cli_session_id: Some(cli_session_id),
@@ -226,111 +373,6 @@ impl Adapter for CodexState {
             cli_session_id: self.cli_session_id.clone(),
             failure_reason: Some(format!("{} did not accept the input", self.label)),
         })
-    }
-
-    fn poll(&mut self) -> Result<PollResult> {
-        if self.rollout_path.is_none() {
-            if let Some(cli_session_id) = self.cli_session_id.clone() {
-                self.rollout_path =
-                    find_codex_rollout_by_session_id(&self.home_dir, &cli_session_id);
-            }
-            if self.rollout_path.is_none()
-                && let Some(pid) = self.cli_pid
-                && let ResolveOutcome::Found((path, cli_session_id)) =
-                    find_codex_rollout_by_pid(pid, &self.home_dir)
-            {
-                self.rollout_path = Some(path);
-                self.cli_session_id = Some(cli_session_id);
-            }
-        }
-
-        let mut result = PollResult {
-            cli_session_id: self.cli_session_id.clone(),
-            final_output: None,
-            final_output_kind: None,
-            final_output_user_text: None,
-            adopt_preamble: None,
-            prompt_ready: false,
-        };
-        let Some(path) = self.rollout_path.clone() else {
-            return Ok(result);
-        };
-        if self.adopt_mode && !self.adopt_preamble_emitted {
-            if !self.adopt_restored_from_metadata {
-                result.adopt_preamble = baseline_codex_adopt_preamble(&path)?;
-            }
-            self.cursor.skip_to(file_size(&path));
-            self.adopt_preamble_emitted = true;
-            return Ok(result);
-        }
-        let lines = self.cursor.drain(&path)?;
-        for line in &lines {
-            let Ok(value) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if value.get("type").and_then(Value::as_str) != Some("response_item") {
-                continue;
-            }
-            let payload = value.get("payload").unwrap_or(&Value::Null);
-            if payload.get("type").and_then(Value::as_str) != Some("message") {
-                continue;
-            }
-            if let Some(role) = payload.get("role").and_then(Value::as_str) {
-                match role {
-                    "user" if self.adopt_mode => {
-                        let text = extract_codex_message_text(payload.get("content"));
-                        if !text.trim().is_empty() {
-                            let normalized = normalize_history_text(&text);
-                            let kind = if self
-                                .pending_remote_user_inputs
-                                .front()
-                                .map(|expected| *expected == normalized)
-                                .unwrap_or(false)
-                            {
-                                let _ = self.pending_remote_user_inputs.pop_front();
-                                PendingTurnKind::Remote
-                            } else {
-                                PendingTurnKind::Local { user_text: text }
-                            };
-                            self.active_turn = Some(kind);
-                        }
-                    }
-                    "assistant"
-                        if payload.get("phase").and_then(Value::as_str) == Some("final_answer") =>
-                    {
-                        let text = extract_codex_text(payload.get("content"), "output_text");
-                        if let Some(text) = self.cursor.emit_if_new(&text) {
-                            let kind = self.active_turn.take().or({
-                                if self.adopt_mode {
-                                    Some(PendingTurnKind::LocalHeadless)
-                                } else {
-                                    None
-                                }
-                            });
-                            result.final_output = Some(text);
-                            match kind {
-                                Some(PendingTurnKind::Local { user_text }) => {
-                                    result.final_output_kind = Some(FinalOutputKind::LocalTurn);
-                                    result.final_output_user_text = Some(user_text);
-                                }
-                                Some(PendingTurnKind::LocalHeadless) => {
-                                    result.final_output_kind =
-                                        Some(FinalOutputKind::LocalTurnHeadless);
-                                }
-                                _ => {}
-                            }
-                            result.prompt_ready = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(result)
-    }
-
-    fn on_spawned(&mut self, child_pid: Option<u32>) {
-        self.cli_pid = child_pid;
     }
 }
 

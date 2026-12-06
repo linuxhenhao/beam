@@ -295,6 +295,7 @@ pub(crate) async fn adopt_zellij_session(
         .unwrap_or_default();
     let session = Session {
         worker_generation: 0,
+        strict_turn_attribution: beam_core::cli_specs::supports_turn_attribution(&req.cli_id),
         session_id: session_id.clone(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -393,6 +394,7 @@ pub(crate) async fn adopt_zellij_session(
         model: None,
         locale: None,
         resume_session_id: None,
+        strict_turn_attribution: session.strict_turn_attribution,
     };
     spawn_worker(state.clone(), session.clone(), init)
         .await

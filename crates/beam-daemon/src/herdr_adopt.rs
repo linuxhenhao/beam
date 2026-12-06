@@ -209,6 +209,7 @@ pub(crate) async fn adopt_herdr_pane(
 
     let session = Session {
         worker_generation: 0,
+        strict_turn_attribution: beam_core::cli_specs::supports_turn_attribution(cli_id),
         session_id: session_id.clone(),
         backend_kind: BackendKind::Herdr,
         herdr_session: Some(state.config.herdr.session.clone()),
@@ -307,6 +308,7 @@ pub(crate) async fn adopt_herdr_pane(
         model: None,
         locale: None,
         resume_session_id: None,
+        strict_turn_attribution: session.strict_turn_attribution,
     };
     spawn_worker(state.clone(), session.clone(), init)
         .await

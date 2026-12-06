@@ -151,6 +151,7 @@ pub(crate) async fn send_input_with_turn(
         DaemonToWorker::Message {
             content: req.content,
             turn_id: turn.turn_id.clone(),
+            origin: turn.origin,
         }
     };
     if let Err(err) = send_worker_message(&state.workers, &session_id, &msg).await {
