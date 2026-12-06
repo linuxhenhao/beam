@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
 use chrono::SecondsFormat;
@@ -10,6 +11,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::BeamPaths;
+use crate::persist::atomic_write_json;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -131,11 +133,27 @@ pub struct CreateTaskInput {
     pub repeat: Option<ScheduleRepeat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver: Option<ScheduleDeliver>,
+    /// New canonical tasks default to enabled. Explicit legacy imports force
+    /// this to `false` so an import cannot start executing by accident.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleTaskUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parsed: Option<ParsedSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +172,52 @@ pub struct ScheduleTaskUpdate {
     pub root_message_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_type: Option<Option<ScheduleChatType>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver: Option<ScheduleDeliver>,
+}
+
+/// Explicit request to import one legacy array record into the canonical map.
+/// The caller must supply every field the legacy record could not describe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyImportInput {
+    pub legacy_id: String,
+    pub task: CreateTaskInput,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ScheduleStoreShape {
+    Missing,
+    Canonical,
+    LegacyArray,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyScheduleRecord {
+    pub index: usize,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Canonical information absent from the legacy record. Import also needs
+    /// an explicit prompt/schedule split, route, and first occurrence.
+    pub missing_fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleStoreInspection {
+    pub store_state: ScheduleStoreShape,
+    pub migration_required: bool,
+    pub tasks: Vec<ScheduledTask>,
+    pub legacy_records: Vec<LegacyScheduleRecord>,
 }
 
 #[derive(Debug, Error)]
@@ -166,6 +230,18 @@ pub enum ScheduleStoreError {
         existing_input_hash: String,
         incoming_input_hash: String,
     },
+    #[error(
+        "MigrationRequired: {path} is a legacy array with {legacy_count} record(s); import explicitly before mutating it"
+    )]
+    MigrationRequired { path: String, legacy_count: usize },
+    #[error("CorruptScheduleStore: {path}: {message}")]
+    Corrupt { path: String, message: String },
+    #[error("InvalidScheduleInput: {0}")]
+    InvalidInput(String),
+    #[error("LegacyScheduleImport: {0}")]
+    LegacyImport(String),
+    #[error("ScheduleStoreWrite: {0}")]
+    Write(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -176,7 +252,9 @@ pub fn create_task(
     paths: &BeamPaths,
     input: CreateTaskInput,
 ) -> Result<ScheduledTask, ScheduleStoreError> {
-    let mut tasks = load_tasks(paths)?;
+    let _guard = lock_store();
+    validate_create_task_input(&input)?;
+    let mut tasks = load_canonical_tasks(paths)?;
     if let Some(id) = &input.id
         && let Some(existing) = tasks.get(id)
     {
@@ -215,7 +293,7 @@ pub fn create_task(
         creator_chat_id: input.creator_chat_id,
         creator_root_message_id: input.creator_root_message_id,
         creator_lark_app_id: input.creator_lark_app_id,
-        enabled: true,
+        enabled: input.enabled.unwrap_or(true),
         created_at: UtcNow::now(),
         last_run_at: None,
         next_run_at: input.next_run_at,
@@ -231,12 +309,13 @@ pub fn create_task(
 }
 
 pub fn get_task(paths: &BeamPaths, id: &str) -> Result<Option<ScheduledTask>, ScheduleStoreError> {
-    let tasks = load_tasks(paths)?;
+    let tasks = load_canonical_tasks(paths)?;
     Ok(tasks.get(id).cloned())
 }
 
 pub fn remove_task(paths: &BeamPaths, id: &str) -> Result<bool, ScheduleStoreError> {
-    let mut tasks = load_tasks(paths)?;
+    let _guard = lock_store();
+    let mut tasks = load_canonical_tasks(paths)?;
     let existed = tasks.remove(id).is_some();
     if existed {
         save_tasks(paths, &tasks)?;
@@ -248,9 +327,36 @@ pub fn update_task(
     paths: &BeamPaths,
     id: &str,
     updates: ScheduleTaskUpdate,
-) -> Result<(), ScheduleStoreError> {
-    let mut tasks = load_tasks(paths)?;
-    if let Some(task) = tasks.get_mut(id) {
+) -> Result<Option<ScheduledTask>, ScheduleStoreError> {
+    let _guard = lock_store();
+    if updates.schedule.is_some() != updates.parsed.is_some() {
+        return Err(ScheduleStoreError::InvalidInput(
+            "schedule and parsed must be updated together".to_string(),
+        ));
+    }
+    let mut tasks = load_canonical_tasks(paths)?;
+    let Some(task) = tasks.get_mut(id) else {
+        return Ok(None);
+    };
+    {
+        if let Some(name) = updates.name {
+            task.name = name;
+        }
+        if let Some(schedule) = updates.schedule {
+            task.schedule = schedule;
+        }
+        if let Some(parsed) = updates.parsed {
+            task.parsed = parsed;
+        }
+        if let Some(prompt) = updates.prompt {
+            task.prompt = prompt;
+        }
+        if let Some(working_dir) = updates.working_dir {
+            task.working_dir = working_dir;
+        }
+        if let Some(chat_id) = updates.chat_id {
+            task.chat_id = chat_id;
+        }
         if let Some(enabled) = updates.enabled {
             task.enabled = enabled;
         }
@@ -278,9 +384,14 @@ pub fn update_task(
         if let Some(chat_type) = updates.chat_type {
             task.chat_type = chat_type;
         }
-        save_tasks(paths, &tasks)?;
+        if let Some(deliver) = updates.deliver {
+            task.deliver = deliver;
+        }
     }
-    Ok(())
+    validate_scheduled_task(task)?;
+    let updated = task.clone();
+    save_tasks(paths, &tasks)?;
+    Ok(Some(updated))
 }
 
 pub fn mark_run(
@@ -290,7 +401,8 @@ pub fn mark_run(
     error: Option<&str>,
     delivery_error: Option<&str>,
 ) -> Result<(), ScheduleStoreError> {
-    let mut tasks = load_tasks(paths)?;
+    let _guard = lock_store();
+    let mut tasks = load_canonical_tasks(paths)?;
     let Some(task) = tasks.get_mut(id) else {
         return Ok(());
     };
@@ -347,8 +459,73 @@ pub fn mark_run(
 }
 
 pub fn list_tasks(paths: &BeamPaths) -> Result<Vec<ScheduledTask>, ScheduleStoreError> {
-    let tasks = load_tasks(paths)?;
+    let tasks = load_canonical_tasks(paths)?;
     Ok(tasks.values().cloned().collect())
+}
+
+/// Read-only view of the schedule store. Legacy arrays are reported with an
+/// import inventory instead of being converted or overwritten.
+pub fn inspect_schedule_store(
+    paths: &BeamPaths,
+) -> Result<ScheduleStoreInspection, ScheduleStoreError> {
+    let path = paths.schedules_json();
+    let raw = read_optional(&path)?;
+    let (store_state, tasks, mut legacy_records) = match raw {
+        None => (ScheduleStoreShape::Missing, BTreeMap::new(), Vec::new()),
+        Some(raw) if raw.trim().is_empty() => {
+            (ScheduleStoreShape::Missing, BTreeMap::new(), Vec::new())
+        }
+        Some(raw) => {
+            let value = parse_json(&path, &raw)?;
+            match value {
+                serde_json::Value::Array(items) => (
+                    ScheduleStoreShape::LegacyArray,
+                    BTreeMap::new(),
+                    parse_legacy_inventory(&items, "schedules.json")?,
+                ),
+                serde_json::Value::Object(_) => {
+                    let tasks = parse_canonical_map(&path, value)?;
+                    (ScheduleStoreShape::Canonical, tasks, Vec::new())
+                }
+                _ => {
+                    return Err(corrupt_store(
+                        &path,
+                        "top-level JSON must be an object map or a legacy array",
+                    ));
+                }
+            }
+        }
+    };
+
+    if matches!(store_state, ScheduleStoreShape::Canonical)
+        && let Some(archive_raw) = read_optional(&paths.schedules_legacy_json())?
+        && !archive_raw.trim().is_empty()
+    {
+        let archive_path = paths.schedules_legacy_json();
+        let value = parse_json(&archive_path, &archive_raw)?;
+        let items = value.as_array().ok_or_else(|| {
+            corrupt_store(
+                &archive_path,
+                "legacy archive must remain a top-level array",
+            )
+        })?;
+        for record in parse_legacy_inventory(items, "schedules.legacy.json")? {
+            let already_imported = match &record.schedule_id {
+                Some(id) => tasks.contains_key(id),
+                None => false,
+            };
+            if !already_imported {
+                legacy_records.push(record);
+            }
+        }
+    }
+
+    Ok(ScheduleStoreInspection {
+        store_state,
+        migration_required: !legacy_records.is_empty(),
+        tasks: tasks.into_values().collect(),
+        legacy_records,
+    })
 }
 
 pub fn append_output_log(
@@ -364,17 +541,25 @@ pub fn append_output_log(
     Ok(path)
 }
 
-fn load_tasks(paths: &BeamPaths) -> Result<BTreeMap<String, ScheduledTask>, ScheduleStoreError> {
+fn load_canonical_tasks(
+    paths: &BeamPaths,
+) -> Result<BTreeMap<String, ScheduledTask>, ScheduleStoreError> {
     let path = paths.schedules_json();
-    if !path.exists() {
+    let Some(raw) = read_optional(&path)? else {
         return Ok(BTreeMap::new());
-    }
-    let raw = fs::read_to_string(&path)?;
+    };
     if raw.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let tasks = serde_json::from_str(&raw)?;
-    Ok(tasks)
+    let value = parse_json(&path, &raw)?;
+    match value {
+        serde_json::Value::Array(items) => Err(ScheduleStoreError::MigrationRequired {
+            path: path.display().to_string(),
+            legacy_count: items.len(),
+        }),
+        serde_json::Value::Object(_) => parse_canonical_map(&path, value),
+        _ => Err(corrupt_store(&path, "top-level JSON must be an object map")),
+    }
 }
 
 fn save_tasks(
@@ -382,12 +567,282 @@ fn save_tasks(
     tasks: &BTreeMap<String, ScheduledTask>,
 ) -> Result<(), ScheduleStoreError> {
     let path = paths.schedules_json();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    atomic_write_json(&path, tasks).map_err(|err| ScheduleStoreError::Write(err.to_string()))
+}
+
+fn lock_store() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn read_optional(path: &std::path::Path) -> Result<Option<String>, ScheduleStoreError> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(tasks)?)?;
-    fs::rename(&tmp, &path)?;
+}
+
+fn parse_json(path: &std::path::Path, raw: &str) -> Result<serde_json::Value, ScheduleStoreError> {
+    serde_json::from_str(raw).map_err(|err| corrupt_store(path, err.to_string()))
+}
+
+fn parse_canonical_map(
+    path: &std::path::Path,
+    value: serde_json::Value,
+) -> Result<BTreeMap<String, ScheduledTask>, ScheduleStoreError> {
+    serde_json::from_value(value).map_err(|err| corrupt_store(path, err.to_string()))
+}
+
+fn corrupt_store(path: &std::path::Path, message: impl Into<String>) -> ScheduleStoreError {
+    ScheduleStoreError::Corrupt {
+        path: path.display().to_string(),
+        message: message.into(),
+    }
+}
+
+fn parse_legacy_inventory(
+    items: &[serde_json::Value],
+    source: &str,
+) -> Result<Vec<LegacyScheduleRecord>, ScheduleStoreError> {
+    let mut records = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(ScheduleStoreError::Corrupt {
+                path: format!("{source}#{index}"),
+                message: "legacy schedule record must be a JSON object".to_string(),
+            });
+        };
+        let text = |key: &str| {
+            obj.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        let schedule_id = text("scheduleId").or_else(|| text("id"));
+        let content = text("content");
+        let created_at = text("createdAt");
+        let status = text("status");
+        let mut missing_fields = Vec::new();
+        if schedule_id.is_none() {
+            missing_fields.push("scheduleId".to_string());
+        }
+        if text("schedule").is_none_or(|value| value.trim().is_empty()) {
+            missing_fields.push("schedule".to_string());
+        }
+        if text("prompt").is_none_or(|value| value.trim().is_empty()) {
+            missing_fields.push("prompt".to_string());
+        }
+        if text("workingDir").is_none_or(|value| value.trim().is_empty()) {
+            missing_fields.push("workingDir".to_string());
+        }
+        if text("chatId").is_none_or(|value| value.trim().is_empty()) {
+            missing_fields.push("chatId".to_string());
+        }
+        let route_missing = text("rootMessageId").is_none()
+            && text("chatType").is_none()
+            && text("larkAppId").is_none();
+        if route_missing {
+            missing_fields.push("route".to_string());
+        }
+        if text("nextRunAt").is_none() {
+            missing_fields.push("nextRunAt".to_string());
+        }
+        records.push(LegacyScheduleRecord {
+            index,
+            source: source.to_string(),
+            schedule_id,
+            content,
+            created_at,
+            status,
+            missing_fields,
+        });
+    }
+    Ok(records)
+}
+
+/// Explicitly import one legacy array record. The original array is archived
+/// byte-for-byte before the canonical map is written, and the imported task
+/// starts disabled.
+pub fn import_legacy_task(
+    paths: &BeamPaths,
+    input: LegacyImportInput,
+) -> Result<ScheduledTask, ScheduleStoreError> {
+    let _guard = lock_store();
+    let schedules_path = paths.schedules_json();
+    let archive_path = paths.schedules_legacy_json();
+    let raw = read_optional(&schedules_path)?;
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
+        return Err(ScheduleStoreError::LegacyImport(
+            "no legacy schedule array found".to_string(),
+        ));
+    };
+    let value = parse_json(&schedules_path, &raw)?;
+    let (mut tasks, legacy_records, legacy_raw) = match value {
+        serde_json::Value::Array(items) => (
+            BTreeMap::new(),
+            parse_legacy_inventory(&items, "schedules.json")?,
+            Some(raw),
+        ),
+        serde_json::Value::Object(_) => {
+            let tasks = parse_canonical_map(&schedules_path, value)?;
+            let Some(archive_raw) = read_optional(&archive_path)? else {
+                return Err(ScheduleStoreError::LegacyImport(
+                    "canonical schedule store has no legacy archive to import".to_string(),
+                ));
+            };
+            let archive_value = parse_json(&archive_path, &archive_raw)?;
+            let Some(items) = archive_value.as_array() else {
+                return Err(corrupt_store(
+                    &archive_path,
+                    "legacy archive must remain a top-level array",
+                ));
+            };
+            (
+                tasks,
+                parse_legacy_inventory(items, "schedules.legacy.json")?,
+                None,
+            )
+        }
+        _ => {
+            return Err(corrupt_store(
+                &schedules_path,
+                "top-level JSON must be an object map or a legacy array",
+            ));
+        }
+    };
+
+    if !legacy_records
+        .iter()
+        .any(|record| record.schedule_id.as_deref() == Some(input.legacy_id.as_str()))
+    {
+        return Err(ScheduleStoreError::LegacyImport(format!(
+            "legacy schedule {:?} not found; inspect the import inventory first",
+            input.legacy_id
+        )));
+    }
+
+    let mut task_input = input.task;
+    if let Some(id) = &task_input.id
+        && id != &input.legacy_id
+    {
+        return Err(ScheduleStoreError::InvalidInput(format!(
+            "import task id {id:?} must match legacy id {:?}",
+            input.legacy_id
+        )));
+    }
+    task_input.id = Some(input.legacy_id.clone());
+    task_input.enabled = Some(false);
+    validate_create_task_input(&task_input)?;
+
+    if let Some(raw) = legacy_raw {
+        match read_optional(&archive_path)? {
+            Some(existing) if existing != raw => {
+                return Err(ScheduleStoreError::LegacyImport(format!(
+                    "{} already exists with different content; refusing to overwrite the archive",
+                    archive_path.display()
+                )));
+            }
+            Some(_) => {}
+            None => {
+                if let Some(parent) = archive_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&archive_path, &raw)?;
+            }
+        }
+    }
+
+    if let Some(existing) = tasks.get(&input.legacy_id) {
+        let existing_hash = compute_input_hash(&canonical_schedule_input(existing))?;
+        let incoming_hash = compute_input_hash(&canonical_schedule_input_input(&task_input))?;
+        if existing_hash == incoming_hash {
+            return Ok(existing.clone());
+        }
+        return Err(ScheduleStoreError::IdempotencyConflict {
+            task_id: input.legacy_id,
+            existing_input_hash: existing_hash,
+            incoming_input_hash: incoming_hash,
+        });
+    }
+
+    let id = input.legacy_id.clone();
+    let task = ScheduledTask {
+        id: id.clone(),
+        name: task_input.name,
+        schedule: task_input.schedule,
+        parsed: task_input.parsed,
+        prompt: task_input.prompt,
+        working_dir: task_input.working_dir,
+        chat_id: task_input.chat_id,
+        root_message_id: task_input.root_message_id,
+        scope: task_input.scope,
+        chat_type: task_input.chat_type,
+        lark_app_id: task_input.lark_app_id,
+        creator_chat_id: task_input.creator_chat_id,
+        creator_root_message_id: task_input.creator_root_message_id,
+        creator_lark_app_id: task_input.creator_lark_app_id,
+        enabled: false,
+        created_at: UtcNow::now(),
+        last_run_at: None,
+        next_run_at: task_input.next_run_at,
+        last_status: None,
+        last_error: None,
+        last_delivery_error: None,
+        repeat: task_input.repeat,
+        deliver: task_input.deliver.unwrap_or_default(),
+    };
+    tasks.insert(id, task.clone());
+    save_tasks(paths, &tasks)?;
+    Ok(task)
+}
+
+pub fn validate_create_task_input(input: &CreateTaskInput) -> Result<(), ScheduleStoreError> {
+    validate_schedule_fields(
+        &input.name,
+        &input.schedule,
+        &input.parsed,
+        &input.prompt,
+        &input.working_dir,
+        &input.chat_id,
+    )
+}
+
+fn validate_scheduled_task(task: &ScheduledTask) -> Result<(), ScheduleStoreError> {
+    validate_schedule_fields(
+        &task.name,
+        &task.schedule,
+        &task.parsed,
+        &task.prompt,
+        &task.working_dir,
+        &task.chat_id,
+    )
+}
+
+fn validate_schedule_fields(
+    name: &str,
+    schedule: &str,
+    parsed: &ParsedSchedule,
+    prompt: &str,
+    working_dir: &str,
+    chat_id: &str,
+) -> Result<(), ScheduleStoreError> {
+    let required = [
+        ("name", name),
+        ("schedule", schedule),
+        ("prompt", prompt),
+        ("workingDir", working_dir),
+        ("chatId", chat_id),
+        ("parsed.display", parsed.display.as_str()),
+    ];
+    for (field, value) in required {
+        if value.trim().is_empty() {
+            return Err(ScheduleStoreError::InvalidInput(format!(
+                "{field} must not be empty"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -411,7 +866,8 @@ fn canonical_schedule_input(task: &ScheduledTask) -> serde_json::Value {
         "deliver": match task.deliver {
             ScheduleDeliver::Origin => "origin",
             ScheduleDeliver::Local => "local",
-        }
+        },
+        "enabled": task.enabled,
     })
 }
 
@@ -435,7 +891,8 @@ fn canonical_schedule_input_input(input: &CreateTaskInput) -> serde_json::Value 
         "deliver": match input.deliver.clone().unwrap_or_default() {
             ScheduleDeliver::Origin => "origin",
             ScheduleDeliver::Local => "local",
-        }
+        },
+        "enabled": input.enabled.unwrap_or(true),
     })
 }
 
@@ -512,219 +969,5 @@ fn default_true() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_paths(label: &str) -> BeamPaths {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        BeamPaths::from_root(std::env::temp_dir().join(format!(
-            "beam-schedule-store-{label}-{nanos}-{}",
-            std::process::id()
-        )))
-    }
-
-    fn parsed_cron() -> ParsedSchedule {
-        ParsedSchedule {
-            kind: ParsedScheduleKind::Cron,
-            run_at: None,
-            minutes: None,
-            expr: Some("0 9 * * *".to_string()),
-            display: "0 9 * * *".to_string(),
-        }
-    }
-
-    #[test]
-    fn create_task_returns_existing_when_canonical_input_matches() {
-        let paths = temp_paths("identical");
-        let input = CreateTaskInput {
-            id: Some("wf_task".to_string()),
-            name: "schedule-demo daily 9am".to_string(),
-            schedule: "0 9 * * *".to_string(),
-            parsed: parsed_cron(),
-            prompt: "Schedule demo: run workflow self-check.".to_string(),
-            working_dir: "/tmp/beam-schedule-demo".to_string(),
-            chat_id: "oc_workflow_demo".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: None,
-            repeat: None,
-            deliver: None,
-        };
-        let created = create_task(&paths, input.clone()).expect("create");
-        let returned = create_task(&paths, input).expect("create existing");
-        assert_eq!(created.id, "wf_task");
-        assert_eq!(returned.id, "wf_task");
-        assert_eq!(list_tasks(&paths).expect("list").len(), 1);
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-
-    #[test]
-    fn create_task_conflicts_when_canonical_input_differs() {
-        let paths = temp_paths("conflict");
-        let input = CreateTaskInput {
-            id: Some("wf_task".to_string()),
-            name: "schedule-demo daily 9am".to_string(),
-            schedule: "0 9 * * *".to_string(),
-            parsed: parsed_cron(),
-            prompt: "Schedule demo: run workflow self-check.".to_string(),
-            working_dir: "/tmp/beam-schedule-demo".to_string(),
-            chat_id: "oc_workflow_demo".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: None,
-            repeat: None,
-            deliver: None,
-        };
-        let _ = create_task(&paths, input).expect("create");
-        let changed = CreateTaskInput {
-            id: Some("wf_task".to_string()),
-            name: "schedule-demo daily 9am".to_string(),
-            schedule: "0 9 * * *".to_string(),
-            parsed: parsed_cron(),
-            prompt: "changed prompt".to_string(),
-            working_dir: "/tmp/beam-schedule-demo".to_string(),
-            chat_id: "oc_workflow_demo".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: None,
-            repeat: None,
-            deliver: None,
-        };
-        let err = create_task(&paths, changed).expect_err("conflict");
-        assert!(matches!(
-            err,
-            ScheduleStoreError::IdempotencyConflict { .. }
-        ));
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-
-    #[test]
-    fn mark_run_removes_finite_repeat_after_completion() {
-        let paths = temp_paths("mark");
-        let input = CreateTaskInput {
-            id: Some("wf_task".to_string()),
-            name: "schedule-demo daily 9am".to_string(),
-            schedule: "0 9 * * *".to_string(),
-            parsed: parsed_cron(),
-            prompt: "Schedule demo: run workflow self-check.".to_string(),
-            working_dir: "/tmp/beam-schedule-demo".to_string(),
-            chat_id: "oc_workflow_demo".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: None,
-            repeat: Some(ScheduleRepeat {
-                times: Some(1),
-                completed: 0,
-            }),
-            deliver: None,
-        };
-        let _ = create_task(&paths, input).expect("create");
-        mark_run(&paths, "wf_task", true, None, None).expect("mark run");
-        assert!(get_task(&paths, "wf_task").expect("get").is_none());
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-
-    #[test]
-    fn mark_run_interval_advances_next_run_at() {
-        let paths = temp_paths("interval-advance");
-        let input = CreateTaskInput {
-            id: Some("int_task".to_string()),
-            name: "every 10 min".to_string(),
-            schedule: "every 10 min".to_string(),
-            parsed: ParsedSchedule {
-                kind: ParsedScheduleKind::Interval,
-                run_at: None,
-                minutes: Some(10),
-                expr: None,
-                display: "every 10 min".to_string(),
-            },
-            prompt: "interval test".to_string(),
-            working_dir: "/tmp".to_string(),
-            chat_id: "oc_test".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: Some("2026-01-01T00:00:00.000Z".to_string()),
-            repeat: None,
-            deliver: None,
-        };
-        let _ = create_task(&paths, input).expect("create");
-        mark_run(&paths, "int_task", true, None, None).expect("mark");
-        let task = get_task(&paths, "int_task")
-            .expect("get")
-            .expect("task exists");
-        assert!(task.enabled, "interval should stay enabled");
-        assert!(task.next_run_at.is_some(), "should have next_run_at");
-        // next_run_at should be in the future (> now)
-        let next = task.next_run_at.unwrap();
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        assert!(next > now, "next_run_at={} should be > now={}", next, now);
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-
-    #[test]
-    fn mark_run_once_disables() {
-        let paths = temp_paths("once-disable");
-        let input = CreateTaskInput {
-            id: Some("once_task".to_string()),
-            name: "run once".to_string(),
-            schedule: "once".to_string(),
-            parsed: ParsedSchedule {
-                kind: ParsedScheduleKind::Once,
-                run_at: None,
-                minutes: None,
-                expr: None,
-                display: "run once".to_string(),
-            },
-            prompt: "once test".to_string(),
-            working_dir: "/tmp".to_string(),
-            chat_id: "oc_test".to_string(),
-            root_message_id: None,
-            scope: Some("thread".to_string()),
-            chat_type: None,
-            lark_app_id: None,
-            creator_chat_id: None,
-            creator_root_message_id: None,
-            creator_lark_app_id: None,
-            next_run_at: Some("2026-01-01T00:00:00.000Z".to_string()),
-            repeat: None,
-            deliver: None,
-        };
-        let _ = create_task(&paths, input).expect("create");
-        mark_run(&paths, "once_task", true, None, None).expect("mark");
-        let task = get_task(&paths, "once_task")
-            .expect("get")
-            .expect("task exists");
-        assert!(!task.enabled, "once should be disabled after run");
-        assert!(task.next_run_at.is_none(), "once should clear next_run_at");
-        let _ = std::fs::remove_dir_all(paths.root());
-    }
-}
+#[path = "schedule_store_tests.rs"]
+mod tests;

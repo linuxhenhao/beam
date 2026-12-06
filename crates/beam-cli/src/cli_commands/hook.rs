@@ -29,6 +29,14 @@ impl ApiClient {
     pub(crate) fn post(&self, url: String) -> SignedBuilder {
         SignedBuilder::new(self.http.clone(), self.http.post(url), self.key.clone())
     }
+
+    pub(crate) fn patch(&self, url: String) -> SignedBuilder {
+        SignedBuilder::new(self.http.clone(), self.http.patch(url), self.key.clone())
+    }
+
+    pub(crate) fn delete(&self, url: String) -> SignedBuilder {
+        SignedBuilder::new(self.http.clone(), self.http.delete(url), self.key.clone())
+    }
 }
 
 /// RequestBuilder wrapper whose `send` HMAC-signs the built request with the

@@ -688,7 +688,7 @@ Claude/Codex transcript 格式会变化。Rust 版应把 bridge 做成 adapter �
 | Rate buckets | `state/rate-buckets.json` | 新增，定期 30 秒落盘 |
 | Lark event dedupe | `state/recent-lark-events.json` | 新增，5 分钟窗口 |
 | Final output retry queue | `state/final-output-retries.json` | 新增，重启后恢复未完成的 final output 投递 |
-| Schedule tasks | `schedules.json` | 已有，新增 daemon scheduler loop 按 next_run_at 触发 |
+| Schedule tasks | `schedules.json` | canonical task map（按 task id 索引），daemon scheduler loop 按 next_run_at 触发；legacy array 不改写，显式导入时原样归档到 `schedules.legacy.json` |
 
 ### 已知限制
 
@@ -702,7 +702,7 @@ Claude/Codex transcript 格式会变化。Rust 版应把 bridge 做成 adapter �
 
 5. **Rate bucket 窗口精度**：定期 30 秒落盘可能导致极端情况下丢失最近 30 秒内的计数，窗口上限误差 ≤ 30 秒。不影响安全性。
 
-6. **Scheduler loop**：daemon 启动后每 30 秒扫描 `schedules.json`，触发 `next_run_at` 到期的 enabled task。Once 类型执行后禁用，interval/cron 类型通过 `mark_run` 计算下一次。
+6. **Scheduler loop**：daemon 启动后每 30 秒扫描 canonical `schedules.json`，触发 `next_run_at` 到期的 enabled task。Once 类型执行后禁用，interval/cron 类型通过 `mark_run` 计算下一次。CLI 的 schedule CRUD 全部走 daemon HTTP API，不再本地写另一套数组格式；daemon 不可达时直接报错。legacy 数组不会被自动迁移，GET 返回 `migrationRequired` 与导入清单；显式导入必须补齐 schedule、prompt、workingDir、chatId 等字段，导入任务以 disabled 状态开始，原数组字节级归档。`beam schedule run` 与 HTTP run 路由在 PR7 前明确返回不支持，避免把入队误报为执行成功。
 
 ## 22. 初始建议
 

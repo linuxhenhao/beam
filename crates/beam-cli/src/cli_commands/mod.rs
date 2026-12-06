@@ -131,7 +131,7 @@ pub(crate) async fn run(command: Command) -> Result<()> {
                     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
                 }
                 Command::Schedule { args } => {
-                    cmd_schedule(args, &paths)?;
+                    cmd_schedule(args, &paths).await?;
                 }
                 Command::Report { content } => {
                     let body = read_send_content(content)?;

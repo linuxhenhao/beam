@@ -88,6 +88,10 @@ Daemon slash-command classification should only intercept Beam daemon commands. 
 
 Workflows add an event-log-driven DAG layer on top of sessions. Activities can call agents, wait for humans, or run side effects. The event log is the recovery source of truth. Wait resolution, cancellation, worker crash, and side-effect completion must all materialize durable events.
 
+## Scheduling
+
+`schedules.json` is the canonical task map keyed by task id; the daemon scans it every 30 seconds and triggers enabled tasks whose `next_run_at` is due. The CLI performs schedule CRUD through the daemon HTTP API and never writes a second local schema; an unreachable daemon is an error. A legacy array is reported as `migrationRequired` with an import inventory and is never converted automatically. Explicit import requires the caller to supply schedule, prompt, working directory, and route fields, archives the original array byte-for-byte to `schedules.legacy.json`, and imports the task disabled. Run and status semantics belong to PR7; until then both the CLI and the HTTP run route explicitly report that execution is unsupported.
+
 ## Recovery Rules
 
 After restart, Beam should:

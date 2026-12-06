@@ -9,5 +9,6 @@ use beam_core::{
 
 mod directory_and_grants;
 mod lark_history;
+mod schedule_api;
 mod session_lifecycle;
 mod workflow_and_cards;

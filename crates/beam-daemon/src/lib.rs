@@ -378,33 +378,6 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         Ok(())
     }
 
-    async fn create_schedule(
-        State(state): State<AppState>,
-        Json(body): Json<Value>,
-    ) -> Json<Value> {
-        let content = body.get("content").and_then(Value::as_str).unwrap_or("");
-        let schedule_id = uuid::Uuid::new_v4().to_string();
-        let task = serde_json::json!({
-            "scheduleId": schedule_id,
-            "content": content,
-            "createdAt": chrono::Utc::now().to_rfc3339(),
-            "status": "active",
-        });
-        let schedules_path = state.paths.schedules_json();
-        let mut schedules: Vec<Value> = tokio::fs::read_to_string(&schedules_path)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        schedules.push(task.clone());
-        let _ = tokio::fs::write(
-            &schedules_path,
-            serde_json::to_string_pretty(&schedules).unwrap_or_default(),
-        )
-        .await;
-        Json(task)
-    }
-
     async fn report_session(
         State(state): State<AppState>,
         AxumPath(session_id): AxumPath<String>,
@@ -697,6 +670,19 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
             "/api/workflows/runs/{run_id}/resume",
             post(resume_workflow_run),
         )
+        .route(
+            "/api/schedules",
+            get(list_schedules_api).post(create_schedule_api),
+        )
+        .route("/api/schedules/import", post(import_legacy_schedule_api))
+        .route(
+            "/api/schedules/{id}",
+            get(get_schedule_api)
+                .patch(patch_schedule_api)
+                .delete(delete_schedule_api),
+        )
+        .route("/api/schedules/{id}/run", post(run_schedule_unsupported))
+        .route("/api/schedules/{id}/runs", post(run_schedule_unsupported))
         .route("/sessions", post(create_session))
         .route("/sessions/{session_id}", get(get_session))
         .route("/sessions/{session_id}/input", post(send_input))
@@ -756,7 +742,6 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         .route("/sessions", get(list_sessions))
         .route("/api/auth", get(auth))
         .route("/dashboard/login", get(dashboard_login))
-        .route("/api/schedules", post(create_schedule))
         .route("/webhook/{workflow_id}", post(handle_webhook_trigger))
         .route(
             "/sessions/{session_id}/history",

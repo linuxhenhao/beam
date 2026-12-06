@@ -454,6 +454,7 @@ mod tests {
                     next_run_at: None,
                     repeat: None,
                     deliver: None,
+                    enabled: None,
                 },
             )
             .unwrap();

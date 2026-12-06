@@ -86,6 +86,12 @@ impl BeamPaths {
         self.root.join("schedules.json")
     }
 
+    /// Untouched copy of a legacy array-shaped `schedules.json`, written only
+    /// when an explicit legacy import starts.
+    pub fn schedules_legacy_json(&self) -> PathBuf {
+        self.root.join("schedules.legacy.json")
+    }
+
     pub fn observed_bots_dir(&self) -> PathBuf {
         self.root.join("observed-bots")
     }

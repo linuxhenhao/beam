@@ -1,12 +1,14 @@
 use super::*;
 
 pub(crate) mod connectors;
+pub(crate) mod schedules;
 pub(crate) mod sessions;
 pub(crate) mod workflows;
 
 // Re-export all handler functions so that lib.rs's glob re-export
 // (`pub(crate) use route_handlers::*;`) continues to work.
 pub(crate) use connectors::*;
+pub(crate) use schedules::*;
 pub(crate) use sessions::*;
 pub(crate) use workflows::*;
 

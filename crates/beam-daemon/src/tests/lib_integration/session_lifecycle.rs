@@ -1,28 +1,29 @@
 use super::*;
 
 #[test]
-fn schedule_create_appends_to_file() {
+fn legacy_schedule_array_is_reported_without_being_rewritten() {
     let tmp = std::env::temp_dir().join(format!("beam-sched-test-{}", uuid::Uuid::new_v4()));
     let paths = BeamPaths::from_root(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    let task = serde_json::json!({
+    let original = serde_json::to_string_pretty(&vec![serde_json::json!({
         "scheduleId": "sched-1",
         "content": "daily at 9am",
         "createdAt": "2026-01-01T00:00:00Z",
         "status": "active",
-    });
-    let schedules_path = paths.schedules_json();
-    std::fs::write(
-        &schedules_path,
-        serde_json::to_string_pretty(&vec![task]).unwrap(),
-    )
+    })])
     .unwrap();
+    let schedules_path = paths.schedules_json();
+    std::fs::write(&schedules_path, &original).unwrap();
 
-    let loaded: Vec<serde_json::Value> =
-        serde_json::from_str(&std::fs::read_to_string(&schedules_path).unwrap()).unwrap();
-    assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0]["scheduleId"].as_str().unwrap(), "sched-1");
+    let inspection = beam_core::inspect_schedule_store(&paths).expect("inspect legacy");
+    assert!(inspection.migration_required);
+    assert_eq!(inspection.legacy_records.len(), 1);
+    assert_eq!(
+        inspection.legacy_records[0].schedule_id.as_deref(),
+        Some("sched-1")
+    );
+    assert_eq!(std::fs::read_to_string(&schedules_path).unwrap(), original);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
