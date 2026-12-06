@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/linuxhenhao/beam/compare/beam-cli-v0.12.1...beam-cli-v0.13.0) - 2026-12-06
+
+### Added
+
+- *(schedule)* UTC 周期 Cron
+- *(send)* 显式 turn 与响应类型
+
+### Fixed
+
+- *(schedule)* claimed runs 与终态结算
+- *(schedule)* 统一 CLI/HTTP 持久化
+
+### Other
+
+- *(schedule)* 移除历史 schedule 兼容
+- *(compat)* 移除运行时与发送兼容层
+
 ## [0.11.1](https://github.com/linuxhenhao/beam/compare/beam-cli-v0.11.0...beam-cli-v0.11.1) - 2026-08-30
 
 ### Fixed
