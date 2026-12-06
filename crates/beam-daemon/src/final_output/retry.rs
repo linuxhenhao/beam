@@ -27,9 +27,7 @@ pub(crate) struct FinalOutputRetryMarker {
     pub(crate) user_text: Option<String>,
     pub(crate) attempt: usize,
     pub(crate) created_at: String,
-    #[serde(default)]
     pub(crate) publication_id: Option<String>,
-    #[serde(default)]
     pub(crate) step: Option<String>,
 }
 
@@ -51,21 +49,6 @@ fn save_final_output_retry_markers_sync(paths: &BeamPaths, markers: &[FinalOutpu
         &paths.final_output_retries_json(),
         &markers.to_vec(),
     );
-}
-
-pub(crate) async fn load_final_output_retry_markers(
-    paths: &BeamPaths,
-) -> Vec<FinalOutputRetryMarker> {
-    let _guard = marker_mutex().lock().await;
-    load_final_output_retry_markers_sync(paths)
-}
-
-pub(crate) async fn save_final_output_retry_markers(
-    paths: &BeamPaths,
-    markers: &[FinalOutputRetryMarker],
-) {
-    let _guard = marker_mutex().lock().await;
-    save_final_output_retry_markers_sync(paths, markers);
 }
 
 pub(crate) async fn persist_final_output_retry_marker(
@@ -112,34 +95,11 @@ pub(crate) fn final_output_turn_key(session_id: &str, turn_id: &str) -> Option<S
     }
 }
 
-pub(crate) fn should_skip_worker_final_output(
-    session: &Session,
-    turn_id: &str,
-    content: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    // ---- turn-id dedupe (unchanged legacy logic) ----
+pub(crate) fn should_skip_worker_final_output(session: &Session, turn_id: &str) -> bool {
     if !turn_id.is_empty() && session.last_final_output_turn_id.as_deref() == Some(turn_id) {
         return true;
     }
-
-    // ---- explicit-send dedupe (minimal botmux-equivalent) ----
-    if let Some(last_explicit_send_at) = session.last_explicit_send_at {
-        let age = now - last_explicit_send_at;
-        if age < chrono::Duration::minutes(10)
-            && normalize_final_output(content)
-                == normalize_final_output(session.last_final_output.as_deref().unwrap_or(""))
-        {
-            return true;
-        }
-    }
-
     false
-}
-
-/// Lightweight content normalisation for dedupe comparisons.
-fn normalize_final_output(content: &str) -> &str {
-    content.trim()
 }
 
 // ---------------------------------------------------------------------------
@@ -362,121 +322,10 @@ fn publication_needs_recovery(publication: &super::ledger::Publication) -> bool 
     true
 }
 
-/// Import pre-ledger retry markers as legacy publications.
-///
-/// A marker only becomes Confirmed when its turn matches the existing
-/// `last_final_output_turn_id` projection; otherwise it stays Prepared so the
-/// normal recovery path retries it.
-pub(crate) async fn import_legacy_retry_markers(state: &AppState) -> bool {
-    let markers = load_final_output_retry_markers(&state.paths).await;
-    if markers.is_empty() {
-        return true;
-    }
-    let mut all_ok = true;
-    for marker in &markers {
-        let session = {
-            let sessions = state.sessions.lock().await;
-            sessions.get(&marker.session_id).cloned()
-        };
-        let Some(session) = session else {
-            all_ok = false;
-            continue;
-        };
-        if session.status != SessionStatus::Active {
-            continue;
-        }
-        let derived = super::ledger::digest_text(&format!(
-            "{}:{}:{}",
-            marker.session_id,
-            marker.turn_id.as_deref().unwrap_or(""),
-            marker.created_at
-        ));
-        let turn_id = marker
-            .turn_id
-            .clone()
-            .filter(|turn_id| !turn_id.is_empty())
-            .unwrap_or_else(|| format!("legacy_{}", derived));
-        let publication_id = marker
-            .publication_id
-            .clone()
-            .unwrap_or_else(|| format!("legacy_{}", derived));
-        let context = super::ledger::turn_reply_context_from_session(&session);
-        let (target_message_id, reply_in_thread) = match session.scope {
-            SessionScope::Thread if !session.root_message_id.is_empty() => {
-                (Some(session.root_message_id.clone()), true)
-            }
-            _ => (None, false),
-        };
-        let spec = super::ledger::PublicationSpec {
-            lark_app_id: session.lark_app_id.clone(),
-            publication_id: publication_id.clone(),
-            response_kind: beam_core::ResponseKind::Final,
-            reply_context: context,
-            content: marker.content.clone(),
-            projection_content: marker.content.clone(),
-            user_text: marker.user_text.clone(),
-            kind: marker.kind,
-            cli_label: session.cli_id.clone(),
-            footer_recipient: final_output_footer_recipient_open_id(&state.paths, &session),
-            target: super::ledger::DeliveryTarget {
-                chat_id: session.chat_id.clone(),
-                target_message_id,
-                reply_in_thread,
-            },
-            pending_card_id: None,
-            images: Vec::new(),
-            files: Vec::new(),
-            execution_output_ref: marker.turn_id.clone(),
-        };
-        match super::ledger::claim_publication(&state.paths, &marker.session_id, &turn_id, spec)
-            .await
-        {
-            Ok(super::ledger::ClaimOutcome::FinalSlotOccupied { .. }) => {}
-            Ok(claim) => {
-                let already_confirmed = marker.turn_id.as_deref().is_some()
-                    && marker.turn_id.as_deref() == session.last_final_output_turn_id.as_deref();
-                if already_confirmed
-                    && let Some(publication) = claim.publication()
-                    && !publication.main.state.is_confirmed()
-                    && let Err(err) = super::ledger::mark_confirmed(
-                        &state.paths,
-                        &marker.session_id,
-                        &turn_id,
-                        &publication_id,
-                        super::ledger::StepRef::Main,
-                        "",
-                        None,
-                    )
-                    .await
-                {
-                    warn!(
-                        "failed to import confirmed legacy final for {} turn {}: {}",
-                        marker.session_id, turn_id, err
-                    );
-                    all_ok = false;
-                }
-            }
-            Err(err) => {
-                warn!(
-                    "failed to import legacy final marker for {}: {}",
-                    marker.session_id, err
-                );
-                all_ok = false;
-            }
-        }
-    }
-    if all_ok {
-        save_final_output_retry_markers(&state.paths, &[]).await;
-    }
-    all_ok
-}
-
-/// Recover durable publications after daemon startup: import old markers, turn
-/// crashed InFlight steps into Unknown, and resume only retryable/unconfirmed
-/// work for active sessions.
+/// Recover durable publications after daemon startup: turn crashed InFlight
+/// steps into Unknown, and resume only retryable/unconfirmed work for active
+/// sessions.
 pub(crate) async fn recover_final_output_deliveries(state: &AppState) {
-    import_legacy_retry_markers(state).await;
-
     let active_sessions: HashSet<String> = {
         let sessions = state.sessions.lock().await;
         sessions

@@ -1,19 +1,19 @@
 //! Explicit turn identity and frozen reply-context resolution for `beam send`.
 //!
-//! PR4 wires the reliable explicit path: the request names a turn (directly or
-//! through an immutable context), the daemon loads the authoritative
-//! `TurnRecord`, and delivery uses that record's frozen `TurnReplyContext`.
-//! Final sends never fall back to the session's current turn.
+//! When the request names a turn (directly or through an immutable context),
+//! the daemon loads the authoritative `TurnRecord` and delivery uses that
+//! record's frozen `TurnReplyContext`. Otherwise delivery uses the session's
+//! current turn and the session projection.
 
 use std::path::PathBuf;
 
 use anyhow::Context;
-use beam_core::{ResponseKind, SendSource, TurnContext, read_turn_record};
+use beam_core::{SendSource, TurnContext, read_turn_record};
 
 use crate::*;
 
-/// Reply routing used by one send. Built from the session projection for the
-/// legacy path and from the frozen turn record for the explicit path.
+/// Reply routing used by one send. Built from the session projection when the
+/// request does not name a turn, and from the frozen turn record otherwise.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedSendContext {
     pub(crate) source: SendSource,
@@ -30,8 +30,11 @@ pub(crate) struct ResolvedSendContext {
 impl ResolvedSendContext {
     pub(crate) fn from_session(session: &Session) -> Self {
         Self {
-            source: SendSource::LegacyUnbound,
-            turn_id: None,
+            source: SendSource::SessionTurn,
+            turn_id: session
+                .current_turn_id
+                .clone()
+                .filter(|turn_id| !turn_id.trim().is_empty()),
             lark_app_id: session.lark_app_id.clone(),
             chat_id: session.chat_id.clone(),
             root_message_id: (!session.root_message_id.is_empty())
@@ -73,9 +76,8 @@ impl ResolvedSendContext {
 /// Resolve a request's send context.
 ///
 /// Order: explicit turn id / immutable context file, then a native verified
-/// adapter/tool/hook binding (not wired into the HTTP send path in PR4), then
-/// the legacy session projection. A `final` request without a reliable turn is
-/// rejected instead of binding to whatever turn is current.
+/// adapter/tool/hook binding (not wired into the HTTP send path), then the
+/// session's current turn.
 pub(crate) async fn resolve_send_context(
     state: &AppState,
     session_id: &str,
@@ -101,17 +103,7 @@ pub(crate) async fn resolve_send_context(
             }
             Ok(ResolvedSendContext::from_turn(&record))
         }
-        None => match req.response_kind {
-            Some(ResponseKind::Final) => {
-                // Native verified adapter/tool/hook identity is not supplied on
-                // this HTTP path yet. Refuse to guess from the current turn.
-                anyhow::bail!(
-                    "response_kind=final requires --turn-id or --turn-context-file; \
-                     refusing to bind the final response to the session's current turn"
-                )
-            }
-            _ => Ok(ResolvedSendContext::from_session(session)),
-        },
+        None => Ok(ResolvedSendContext::from_session(session)),
     }
 }
 

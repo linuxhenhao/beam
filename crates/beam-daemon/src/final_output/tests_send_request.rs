@@ -248,23 +248,26 @@ async fn explicit_final_with_unknown_turn_is_rejected() {
 }
 
 #[tokio::test]
-async fn final_without_turn_is_rejected_instead_of_binding_current_session() {
+async fn final_without_turn_uses_session_current_turn() {
+    let _env_lock = lark_base_url_env_lock().lock().expect("lark env lock");
+    let base_url = start_mock_lark_server().await;
+    let _guard = LarkBaseUrlEnvGuard::set(&base_url);
     let (paths, state, session_id) = state_with_session("send-final-no-turn").await;
 
-    let err = handle_final_output_request(
+    let response = handle_final_output_request(
         &state,
         &session_id,
         request("done", None, Some(ResponseKind::Final), true),
     )
     .await
-    .expect_err("final without turn must fail");
+    .expect("final without turn uses the current turn");
 
-    assert!(
-        err.to_string().contains("requires --turn-id"),
-        "unexpected error: {err}"
-    );
+    assert_eq!(response.source, SendSource::SessionTurn);
+    assert_eq!(response.turn_id.as_deref(), Some("turn-B"));
+    assert_eq!(response.status, "delivered");
     let stored = stored_session(&state, &session_id).await;
-    assert_eq!(stored.last_final_output, None);
+    assert_eq!(stored.last_final_output.as_deref(), Some("done"));
+    assert_eq!(stored.last_final_output_turn_id.as_deref(), Some("turn-B"));
     maybe_remove_dir(&paths.root().to_path_buf());
 }
 
@@ -309,7 +312,6 @@ async fn progress_does_not_occupy_final_state_and_final_still_delivers() {
     let stored = stored_session(&state, &session_id).await;
     assert_eq!(stored.last_final_output, None);
     assert_eq!(stored.last_final_output_turn_id, None);
-    assert_eq!(stored.last_explicit_send_at, None);
     assert_eq!(
         stored.pending_response_card_id.as_deref(),
         Some("om_pending_A"),
@@ -332,8 +334,6 @@ async fn progress_does_not_occupy_final_state_and_final_still_delivers() {
     let stored = stored_session(&state, &session_id).await;
     assert_eq!(stored.last_final_output.as_deref(), Some("A final"));
     assert_eq!(stored.last_final_output_turn_id.as_deref(), Some("turn-A"));
-    assert_eq!(stored.last_explicit_send_at, None);
-
     let requests = mock_lark_requests().lock().unwrap().clone();
     assert!(
         requests
@@ -345,7 +345,7 @@ async fn progress_does_not_occupy_final_state_and_final_still_delivers() {
 }
 
 #[tokio::test]
-async fn legacy_structured_send_without_turn_keeps_old_behavior_and_is_labeled() {
+async fn structured_send_without_turn_uses_session_current_turn() {
     let _env_lock = lark_base_url_env_lock().lock().expect("lark env lock");
     let base_url = start_mock_lark_server().await;
     let _guard = LarkBaseUrlEnvGuard::set(&base_url);
@@ -360,13 +360,12 @@ async fn legacy_structured_send_without_turn_keeps_old_behavior_and_is_labeled()
     .expect("legacy structured send");
 
     assert_eq!(response.status, "delivered");
-    assert_eq!(response.source, SendSource::LegacyUnbound);
-    assert_eq!(response.turn_id, None);
+    assert_eq!(response.source, SendSource::SessionTurn);
+    assert_eq!(response.turn_id.as_deref(), Some("turn-B"));
 
     let stored = stored_session(&state, &session_id).await;
     assert_eq!(stored.last_final_output.as_deref(), Some("legacy done"));
     assert_eq!(stored.last_final_output_turn_id.as_deref(), Some("turn-B"));
-    assert!(stored.last_explicit_send_at.is_some());
     maybe_remove_dir(&paths.root().to_path_buf());
 }
 

@@ -225,10 +225,6 @@ impl Adapter for ClaudeState {
         Ok(result)
     }
 
-    fn supports_turn_attribution(&self) -> bool {
-        true
-    }
-
     fn on_spawned(&mut self, child_pid: Option<u32>) {
         self.cli_pid = child_pid;
     }

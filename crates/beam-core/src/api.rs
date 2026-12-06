@@ -98,9 +98,8 @@ pub enum SendSource {
     ExplicitTurn,
     /// A verified adapter/tool/hook binding supplied the turn identity.
     NativeVerified,
-    /// No reliable turn identity was available; the legacy session projection
-    /// was used.
-    LegacyUnbound,
+    /// The request did not name a turn, so the session's current turn was used.
+    SessionTurn,
 }
 
 impl SendSource {
@@ -108,13 +107,13 @@ impl SendSource {
         match self {
             Self::ExplicitTurn => "explicit_turn",
             Self::NativeVerified => "native_verified",
-            Self::LegacyUnbound => "legacy_unbound",
+            Self::SessionTurn => "session_turn",
         }
     }
 }
 
 /// Result of a structured send. Delivery is synchronous, so `status` is
-/// `delivered`, `partial`, `accepted` (legacy path), or `noop` (local session).
+/// `delivered`, `partial`, or `noop` (local session).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SendResponse {
     pub publication_id: String,
@@ -412,9 +411,9 @@ mod tests {
     use crate::turn::{TurnOrigin, TurnRecord, TurnReplyContext};
 
     #[test]
-    fn legacy_final_output_request_parses_without_new_fields() {
+    fn final_output_request_optional_fields_are_omittable() {
         let req: FinalOutputRequest =
-            serde_json::from_str(r#"{"content":"hello"}"#).expect("legacy payload");
+            serde_json::from_str(r#"{"content":"hello"}"#).expect("minimal payload");
         assert_eq!(req.content, "hello");
         assert_eq!(req.turn_id, None);
         assert_eq!(req.turn_context_file, None);

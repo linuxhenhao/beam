@@ -90,7 +90,9 @@ fn make_session(sid: &str, workspace_id: &str, pane_id: &str) -> Session {
             "lark_app_id": "local",
             "backend_kind": "herdr",
             "herdr_workspace_id": "{workspace_id}",
-            "herdr_pane_id": "{pane_id}"
+            "herdr_pane_id": "{pane_id}",
+            "pending_response_card_turn_id": null,
+            "worker_generation": 0
         }}"#
     ))
     .expect("session JSON")

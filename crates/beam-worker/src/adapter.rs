@@ -117,13 +117,6 @@ pub trait Adapter: Send + std::fmt::Debug {
     /// Drain the CLI transcript and report newly completed final output.
     fn poll(&mut self) -> Result<PollResult>;
 
-    /// Whether this adapter can reliably bind completed output to the input
-    /// occurrence that produced it. Unsupported adapters keep the legacy
-    /// current-turn reply path.
-    fn supports_turn_attribution(&self) -> bool {
-        false
-    }
-
     /// Called after the CLI process is spawned. Default: no-op.
     fn on_spawned(&mut self, _child_pid: Option<u32>) {}
 
@@ -185,10 +178,6 @@ impl CliAdapter {
 
     pub fn poll(&mut self) -> Result<PollResult> {
         self.inner.poll()
-    }
-
-    pub fn supports_turn_attribution(&self) -> bool {
-        self.inner.supports_turn_attribution()
     }
 
     pub fn on_spawned(&mut self, child_pid: Option<u32>) {
@@ -523,7 +512,6 @@ pub(crate) mod test_support {
     pub(crate) fn test_init(cli_id: &str) -> InitConfig {
         InitConfig {
             worker_generation: 0,
-            strict_turn_attribution: false,
             session_id: "session-test".to_string(),
             backend_kind: Default::default(),
             herdr_session: None,

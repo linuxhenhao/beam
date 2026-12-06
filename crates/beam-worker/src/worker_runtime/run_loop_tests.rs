@@ -6,7 +6,6 @@ fn daemon_message_desc_labels_variants_without_content() {
     let msg = DaemonToWorker::Message {
         content: "secret prompt".to_string(),
         turn_id: "t-1".to_string(),
-        origin: TurnOrigin::Lark,
     };
     let desc = daemon_message_desc(&msg);
     assert!(desc.contains("Message"));
@@ -75,7 +74,7 @@ fn completed_outputs_use_attributed_turn_not_current_turn() {
         ..Default::default()
     };
 
-    let messages = poll_final_output_messages(&poll, "turn-b", "session-test", false);
+    let messages = poll_final_output_messages(&poll, "turn-b", "session-test");
     assert_eq!(messages.len(), 2);
     let WorkerToDaemon::FinalOutput {
         content, turn_id, ..
@@ -105,7 +104,7 @@ fn local_output_gets_stable_local_turn_key() {
         ..Default::default()
     };
 
-    let messages = poll_final_output_messages(&poll, "remote-turn", "session-test", false);
+    let messages = poll_final_output_messages(&poll, "remote-turn", "session-test");
     let WorkerToDaemon::FinalOutput {
         turn_id,
         kind,
@@ -122,7 +121,7 @@ fn local_output_gets_stable_local_turn_key() {
 }
 
 #[test]
-fn unattributed_output_still_uses_legacy_current_turn() {
+fn unattributed_output_is_dropped() {
     let poll = PollResult {
         completed_outputs: vec![completion(
             "unattributed",
@@ -133,50 +132,11 @@ fn unattributed_output_still_uses_legacy_current_turn() {
         ..Default::default()
     };
 
-    let messages = poll_final_output_messages(&poll, "current-turn", "session-test", false);
-    let WorkerToDaemon::FinalOutput { turn_id, .. } = &messages[0] else {
-        panic!("expected final output");
-    };
-    assert_eq!(turn_id, "current-turn");
-}
-
-#[test]
-fn strict_mode_drops_unattributed_output() {
-    let poll = PollResult {
-        completed_outputs: vec![completion(
-            "unattributed",
-            OutputAttribution::Unattributed {
-                reason: "no transcript match".to_string(),
-            },
-        )],
-        ..Default::default()
-    };
-
-    let messages = poll_final_output_messages(&poll, "current-turn", "session-test", true);
+    let messages = poll_final_output_messages(&poll, "current-turn", "session-test");
     assert!(
         messages.is_empty(),
-        "strict attribution must not send unattributed output as current-turn final"
+        "unattributed output must not be sent as a current-turn final"
     );
-}
-
-#[test]
-fn strict_mode_keeps_bound_output() {
-    let poll = PollResult {
-        completed_outputs: vec![completion(
-            "bound",
-            OutputAttribution::Bound {
-                turn_id: "turn-a".to_string(),
-                source_key: "src-a".to_string(),
-            },
-        )],
-        ..Default::default()
-    };
-
-    let messages = poll_final_output_messages(&poll, "turn-b", "session-test", true);
-    let WorkerToDaemon::FinalOutput { turn_id, .. } = &messages[0] else {
-        panic!("expected final output");
-    };
-    assert_eq!(turn_id, "turn-a");
 }
 
 #[test]
@@ -188,7 +148,7 @@ fn legacy_poll_final_output_still_replies_with_current_turn() {
         ..Default::default()
     };
 
-    let messages = poll_final_output_messages(&poll, "legacy-turn", "session-test", false);
+    let messages = poll_final_output_messages(&poll, "legacy-turn", "session-test");
     let WorkerToDaemon::FinalOutput {
         content, turn_id, ..
     } = &messages[0]
@@ -200,13 +160,13 @@ fn legacy_poll_final_output_still_replies_with_current_turn() {
 }
 
 #[test]
-fn legacy_poll_final_output_still_emits_in_strict_mode() {
+fn legacy_poll_final_output_still_emits() {
     let poll = PollResult {
         final_output: Some("legacy answer".to_string()),
         ..Default::default()
     };
 
-    let messages = poll_final_output_messages(&poll, "legacy-turn", "session-test", true);
+    let messages = poll_final_output_messages(&poll, "legacy-turn", "session-test");
     assert_eq!(messages.len(), 1);
     let WorkerToDaemon::FinalOutput {
         content, turn_id, ..
@@ -232,6 +192,6 @@ fn attributed_outputs_do_not_duplicate_legacy_fallback() {
         ..Default::default()
     };
 
-    let messages = poll_final_output_messages(&poll, "current-turn", "session-test", false);
+    let messages = poll_final_output_messages(&poll, "current-turn", "session-test");
     assert_eq!(messages.len(), 1);
 }

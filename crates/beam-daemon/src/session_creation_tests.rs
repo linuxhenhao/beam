@@ -738,16 +738,5 @@ async fn create_session_internal_populates_bot_identity() {
         Some(prompt_turn_id),
         "current_turn_id should mirror the first-turn prompt turn id"
     );
-    assert!(
-        session.strict_turn_attribution,
-        "codex sessions should freeze strict attribution at creation"
-    );
-    assert_eq!(
-        init.get("strict_turn_attribution")
-            .and_then(serde_json::Value::as_bool),
-        Some(true),
-        "worker init must copy the frozen strict-attribution gate"
-    );
-
     maybe_remove_dir(&paths.root().to_path_buf());
 }

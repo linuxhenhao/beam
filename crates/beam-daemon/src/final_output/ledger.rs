@@ -35,20 +35,6 @@ fn ledger_schema_version() -> u32 {
     1
 }
 
-pub(crate) fn turn_reply_context_from_session(session: &Session) -> TurnReplyContext {
-    TurnReplyContext {
-        lark_app_id: session.lark_app_id.clone(),
-        chat_id: session.chat_id.clone(),
-        root_message_id: (!session.root_message_id.is_empty())
-            .then(|| session.root_message_id.clone()),
-        quote_message_id: session.quote_target_id.clone(),
-        sender_open_id: session.quote_target_sender_open_id.clone(),
-        owner_fallback_open_id: session.owner_open_id.clone(),
-        scope: session.scope,
-        chat_type: session.chat_type.clone(),
-    }
-}
-
 pub(crate) fn turn_reply_context_from_send_context(
     context: &ResolvedSendContext,
 ) -> TurnReplyContext {
@@ -287,15 +273,6 @@ pub(crate) enum ClaimOutcome {
     FinalSlotOccupied {
         publication_id: String,
     },
-}
-
-impl ClaimOutcome {
-    pub(crate) fn publication(&self) -> Option<&Publication> {
-        match self {
-            Self::New(publication) | Self::Existing(publication) => Some(publication),
-            Self::FinalSlotOccupied { .. } => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

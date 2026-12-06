@@ -9,7 +9,7 @@ pub(crate) use anyhow::{Context, Result};
 pub(crate) use beam_core::{
     BeamPaths, CliUsageLimitKind, CliUsageLimitState, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS,
     DaemonToWorker, DisplayMode, InitConfig, ScreenAnalyzerConfig, ScreenStatus, TermActionKey,
-    TranscriptChoice, TuiPromptOption, TurnOrigin, WorkerToDaemon,
+    TranscriptChoice, TuiPromptOption, WorkerToDaemon,
 };
 pub(crate) use image::{ColorType, ImageBuffer, ImageEncoder, Rgba, codecs::png::PngEncoder};
 pub(crate) use reqwest::multipart::{Form, Part};

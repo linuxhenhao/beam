@@ -14,19 +14,13 @@ pub struct TurnRecord {
     pub origin: TurnOrigin,
     pub reply: TurnReplyContext,
     pub dispatch: DispatchState,
-    #[serde(default)]
     pub input_generation: u64,
-    #[serde(default)]
     pub transcript_binding: Option<TranscriptBinding>,
-    #[serde(default)]
     pub execution: TurnExecutionState,
     /// Attributed adapter output or the explicit final declaration that made
     /// this turn terminal. Kept separate from delivery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_output: Option<String>,
-    #[serde(default)]
     pub created_at: DateTime<Utc>,
-    #[serde(default)]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -70,17 +64,11 @@ pub enum TurnExecutionState {
 pub struct TurnReplyContext {
     pub lark_app_id: String,
     pub chat_id: String,
-    #[serde(default)]
     pub root_message_id: Option<String>,
-    #[serde(default)]
     pub quote_message_id: Option<String>,
-    #[serde(default)]
     pub sender_open_id: Option<String>,
-    #[serde(default)]
     pub owner_fallback_open_id: Option<String>,
-    #[serde(default)]
     pub scope: SessionScope,
-    #[serde(default)]
     pub chat_type: Option<String>,
 }
 

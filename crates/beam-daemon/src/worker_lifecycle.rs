@@ -484,12 +484,7 @@ pub(crate) async fn spawn_worker(
                             let Some(entry) = sessions.get_mut(&session_id_for_task) else {
                                 continue;
                             };
-                            if should_skip_worker_final_output(
-                                entry,
-                                &turn_id,
-                                &content,
-                                chrono::Utc::now(),
-                            ) {
+                            if should_skip_worker_final_output(entry, &turn_id) {
                                 continue;
                             }
                             entry.last_screen_status = Some(ScreenStatus::Idle);
@@ -905,7 +900,6 @@ pub(crate) fn build_init_from_session(
         model: session.model.clone(),
         locale: session.locale.clone(),
         resume_session_id: session.resume_session_id.clone(),
-        strict_turn_attribution: session.strict_turn_attribution,
     })
 }
 pub(crate) async fn send_worker_message(

@@ -123,33 +123,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn turn_attribution_capability_is_explicit() {
-        let _lock = home_test_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        for cli_id in ["claude-code", "codex", "traex"] {
-            let adapter = create_adapter(&test_init(cli_id)).expect("adapter");
-            assert!(
-                adapter.supports_turn_attribution(),
-                "{cli_id} should support turn attribution"
-            );
-        }
-        for cli_id in [
-            "opencode",
-            "gemini",
-            "coco",
-            "hermes",
-            "antigravity",
-            "kimi",
-            "grok",
-        ] {
-            let adapter = create_adapter(&test_init(cli_id)).expect("adapter");
-            assert!(
-                !adapter.supports_turn_attribution(),
-                "{cli_id} must keep legacy attribution"
-            );
-        }
-    }
 }

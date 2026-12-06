@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use crate::adapter::OutputAttribution;
 use beam_core::FinalOutputKind;
-use beam_core::TurnOrigin;
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("beam-codex-{}-{}", name, uuid::Uuid::new_v4()))
@@ -293,7 +292,6 @@ async fn context_write_records_pending_occurrence_only_once() {
     };
     let context = TurnInputContext {
         turn_id: "turn-a".to_string(),
-        origin: TurnOrigin::Lark,
         context_path: None,
     };
 

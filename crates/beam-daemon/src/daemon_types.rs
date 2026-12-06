@@ -381,9 +381,7 @@ pub(crate) struct PendingResponsePatchMarker {
     pub(crate) created_at: String,
     #[serde(default)]
     pub(crate) patched_at: Option<String>,
-    #[serde(default)]
     pub(crate) turn_id: Option<String>,
-    #[serde(default)]
     pub(crate) publication_id: Option<String>,
 }
 

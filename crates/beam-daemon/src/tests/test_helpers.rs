@@ -358,7 +358,6 @@ pub(crate) fn test_decision_workflow() -> WorkflowDefinition {
 pub(crate) fn make_session(session_id: &str) -> Session {
     Session {
         worker_generation: 0,
-        strict_turn_attribution: false,
         session_id: session_id.to_string(),
         backend_kind: BackendKind::Zellij,
         herdr_session: None,
@@ -402,7 +401,6 @@ pub(crate) fn make_session(session_id: &str) -> Session {
         terminal_url: None,
         last_final_output_turn_id: None,
         last_final_output: None,
-        last_explicit_send_at: None,
         adopted_from: None,
         bot_name: None,
         bot_open_id: None,

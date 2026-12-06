@@ -177,7 +177,6 @@ pub(crate) async fn create_session_internal_with_ids(
     session_id: String,
     prompt_turn_id: Option<String>,
 ) -> Result<SessionSummary> {
-    let strict_turn_attribution = beam_core::cli_specs::supports_turn_attribution(&spec.cli_id);
     // Resolve backend at create time (adopt → bot → daemon default); restore
     // only reads the persisted value.
     let (backend_kind, herdr_session) = match spec.backend_override {
@@ -242,7 +241,6 @@ pub(crate) async fn create_session_internal_with_ids(
         terminal_url: None,
         last_final_output_turn_id: None,
         last_final_output: None,
-        last_explicit_send_at: None,
         adopted_from: spec.adopted_from.clone(),
         bot_name: bot_name.clone(),
         bot_open_id: bot_open_id.clone(),
@@ -253,7 +251,6 @@ pub(crate) async fn create_session_internal_with_ids(
         resume_session_id: None,
         agent_attention: None,
         current_turn_id: prompt_turn_id.clone(),
-        strict_turn_attribution,
     };
     {
         let snapshot = {
@@ -299,7 +296,6 @@ pub(crate) async fn create_session_internal_with_ids(
         model: None,
         locale: spec.locale,
         resume_session_id: None,
-        strict_turn_attribution,
     };
     spawn_worker(state.clone(), session.clone(), init).await?;
     Ok(SessionSummary::from(&session))

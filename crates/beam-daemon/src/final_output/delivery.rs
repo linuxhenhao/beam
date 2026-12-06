@@ -2,7 +2,7 @@
 //!
 //! This module contains:
 //! - `handle_final_output_request` — structured send handler
-//! - `deliver_final_output_once` — single-delivery path (worker bridge / legacy)
+//! - `deliver_final_output_once` — single-delivery path (worker bridge)
 //! - Footer, mention, off-topic hint, and reply-card helpers
 //!
 //! Invariant: `deliver_final_output_once` only patches a pending response card
@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use beam_core::{ResponseKind, SendSource};
+use beam_core::ResponseKind;
 
 use crate::prompt::ObservedBot;
 use crate::*;
@@ -355,33 +355,6 @@ pub(crate) async fn handle_final_output_request(
         .filter(|&&v| v)
         .count();
 
-    // ---- backward compatibility: old { "content": "..." } requests ----
-    let is_legacy_request = mention_count == 0
-        && req.files.is_empty()
-        && req.images.is_empty()
-        && req.chat_id.is_none()
-        && req.into.is_none()
-        && req.quote.is_none()
-        && !req.top_level
-        && !req.no_quote
-        && !req.voice
-        && req.attention.is_none()
-        && req.turn_id.is_none()
-        && req.turn_context.is_none()
-        && req.turn_context_file.is_none()
-        && req.response_kind.is_none();
-    if is_legacy_request {
-        deliver_final_output_once(state, session_id, &req.content, None, None, None).await?;
-        return Ok(SendResponse {
-            publication_id,
-            turn_id: None,
-            status: "accepted".to_string(),
-            source: SendSource::LegacyUnbound,
-            message_ids: Vec::new(),
-            attachment_errors: Vec::new(),
-        });
-    }
-
     if mention_count == 0 {
         anyhow::bail!(
             "no mention decision: you must choose exactly one of --mention-back, \
@@ -411,7 +384,7 @@ pub(crate) async fn handle_final_output_request(
         // session id (e.g. an inherited foreign BEAM_SESSION_ID).
         anyhow::bail!("session is closed: {}", session_id);
     }
-    // ---- resolve reliable send context (explicit turn before legacy session) ----
+    // ---- resolve send context (explicit turn before session current turn) ----
     let context = resolve_send_context(state, session_id, &session, &req).await?;
     if context.lark_app_id == "local" {
         return Ok(SendResponse {
@@ -426,8 +399,8 @@ pub(crate) async fn handle_final_output_request(
 
     // Captured up front (not after delivery) so a new turn starting mid-send
     // cannot be marked as answered by a send that belongs to the prior turn.
-    // Explicit sends answer their named turn; the legacy path keeps the old
-    // current-turn snapshot behavior.
+    // Explicit sends answer their named turn; otherwise the session's current
+    // turn is captured here.
     let answered_turn_id = match context.turn_id.clone() {
         Some(turn_id) => Some(turn_id),
         None => current_turn_id_for_explicit_send(state, session_id).await,
@@ -495,8 +468,7 @@ pub(crate) async fn handle_final_output_request(
         )
     };
 
-    // Explicit turn sends use the durable per-turn publication ledger. The
-    // legacy unbound structured path below keeps its historical behavior.
+    // Turn-bound sends use the durable per-turn publication ledger.
     if let Some(turn_id) = context.turn_id.clone() {
         let response_kind = req.response_kind.unwrap_or(ResponseKind::Final);
         let pending_card_id = if response_kind == ResponseKind::Final
@@ -749,27 +721,14 @@ pub(crate) async fn handle_final_output_request(
     }
 
     // Only a final response owns final publication state. Progress/auxiliary
-    // are visible messages but must not mark the turn answered, occupy the
-    // final slot, or feed the legacy same-content suppression marker.
+    // are visible messages but must not mark the turn answered or occupy the
+    // final slot.
     if final_kind {
         // Passing the answered turn id marks this turn as answered explicitly,
         // so the worker's final output for the same turn is skipped by turn-id
         // dedupe even when its content differs from this send.
         commit_delivered_final_output(state, session_id, &req.content, answered_turn_id.as_deref())
             .await?;
-
-        // The 10-minute same-content suppression is a legacy-only compatibility
-        // branch; explicit turn sends rely on turn-id dedupe instead.
-        if req.response_kind.is_none() {
-            let snapshot = {
-                let mut sessions = state.sessions.lock().await;
-                if let Some(session) = sessions.get_mut(session_id) {
-                    session.last_explicit_send_at = Some(Utc::now());
-                }
-                sessions.clone()
-            };
-            let _ = persist_sessions(state, &snapshot).await;
-        }
     }
 
     Ok(SendResponse {
@@ -793,7 +752,7 @@ pub(crate) async fn handle_final_output_request(
 /// Deliver final output once, handling pending response card patching.
 ///
 /// This is the single-delivery path used by:
-/// - Legacy backward-compatible sends
+/// - Sends without a resolvable turn
 /// - Worker bridge delivery (via `schedule_final_output_delivery`)
 /// - Auto-resume on daemon restart
 ///

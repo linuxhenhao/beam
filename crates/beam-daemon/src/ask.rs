@@ -592,7 +592,6 @@ mod tests {
                 "sess-1".to_string(),
                 Session {
                     worker_generation: 0,
-                    strict_turn_attribution: false,
                     session_id: "sess-1".to_string(),
                     backend_kind: BackendKind::Zellij,
                     herdr_session: None,
@@ -636,7 +635,6 @@ mod tests {
                     terminal_url: None,
                     last_final_output_turn_id: None,
                     last_final_output: None,
-                    last_explicit_send_at: None,
                     adopted_from: None,
                     model: None,
                     locale: None,

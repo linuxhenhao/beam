@@ -118,12 +118,6 @@ pub(crate) fn build_send_request(args: SendArgs) -> Result<FinalOutputRequest> {
              Choose progress|final|auxiliary."
         );
     }
-    if args.response_kind == Some(ResponseKind::Final) && turn_id.is_none() {
-        bail!(
-            "--response-kind final requires --turn-id or --turn-context-file; \
-             beam will not bind a final response to the current session turn."
-        );
-    }
     let publication_id = match args.publication_id {
         Some(raw) => {
             let trimmed = raw.trim();

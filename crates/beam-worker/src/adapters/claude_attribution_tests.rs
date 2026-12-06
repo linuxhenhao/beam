@@ -156,7 +156,6 @@ async fn context_write_records_pending_occurrence() {
     };
     let context = TurnInputContext {
         turn_id: "turn-a".to_string(),
-        origin: beam_core::TurnOrigin::Lark,
         context_path: None,
     };
 

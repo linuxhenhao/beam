@@ -15,14 +15,13 @@ pub(crate) fn local_output_turn_id(source_key: &str) -> String {
 /// Turn a poll result into final-output IPC messages.
 ///
 /// Bound outputs use their own turn id. Local outputs get a stable local turn
-/// key. Only genuinely unattributed or legacy output falls back to the
-/// current turn, preserving the pre-PR3 reply path for adapters without
-/// bindings.
+/// key. Unattributed output is dropped with a warning; adapters without a
+/// binding model report completed output through `PollResult::final_output`
+/// instead.
 pub(crate) fn poll_final_output_messages(
     poll: &PollResult,
     current_turn_id: &str,
     session_id: &str,
-    strict_turn_attribution: bool,
 ) -> Vec<WorkerToDaemon> {
     if !poll.completed_outputs.is_empty() {
         let mut messages = Vec::with_capacity(poll.completed_outputs.len());
@@ -42,21 +41,13 @@ pub(crate) fn poll_final_output_messages(
                     )
                 }
                 OutputAttribution::Unattributed { reason } => {
-                    if strict_turn_attribution {
-                        warn!(
-                            session = %session_id,
-                            turn = %current_turn_id,
-                            reason = %reason,
-                            "dropping unattributed adapter output in strict attribution mode"
-                        );
-                        continue;
-                    }
-                    debug!(reason = %reason, turn = %current_turn_id, "unattributed adapter output; using legacy current-turn fallback");
-                    (
-                        current_turn_id.to_string(),
-                        output.kind,
-                        output.user_text.clone(),
-                    )
+                    warn!(
+                        session = %session_id,
+                        turn = %current_turn_id,
+                        reason = %reason,
+                        "dropping unattributed adapter output"
+                    );
+                    continue;
                 }
             };
             messages.push(WorkerToDaemon::FinalOutput {

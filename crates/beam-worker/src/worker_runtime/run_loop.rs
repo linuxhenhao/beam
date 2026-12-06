@@ -47,14 +47,6 @@ pub async fn run(init: InitConfig) -> Result<()> {
     let session_name = format!("beam-{}", &init.session_id[..8.min(init.session_id.len())]);
     let paths = BeamPaths::discover()?;
     let adapter = Arc::new(Mutex::new(CliAdapter::from_init(&init)?));
-    let supports_turn_attribution = adapter.lock().await.supports_turn_attribution();
-    if init.strict_turn_attribution && !supports_turn_attribution {
-        warn!(
-            session = %init.session_id,
-            adapter = %init.cli_id,
-            "strict turn attribution requested for an unsupported adapter; legacy replies stay active"
-        );
-    }
     // Backend selection: Herdr adopted sessions observe a user pane; Herdr
     // managed sessions spawn into a labeled workspace; everything else keeps
     // the zellij path unchanged.
@@ -169,7 +161,6 @@ pub async fn run(init: InitConfig) -> Result<()> {
     let sample_usage_limit_tracker = usage_limit_tracker.clone();
     let sample_current_turn_id = current_turn_id.clone();
     let poll_session_id = init.session_id.clone();
-    let strict_turn_attribution = init.strict_turn_attribution;
     let last_uploaded_hash = Arc::new(Mutex::new(None::<String>));
     let last_broadcast_hash: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sample_last_broadcast_hash = last_broadcast_hash.clone();
@@ -253,12 +244,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
                     .await;
                 }
                 let current_turn = sample_current_turn_id.read().await.clone();
-                for message in poll_final_output_messages(
-                    &poll,
-                    &current_turn,
-                    &poll_session_id,
-                    strict_turn_attribution,
-                ) {
+                for message in poll_final_output_messages(&poll, &current_turn, &poll_session_id) {
                     let _ = send_message(&sample_stdout, &message).await;
                 }
                 if poll.prompt_ready {
@@ -574,7 +560,6 @@ pub async fn run(init: InitConfig) -> Result<()> {
         *last_uploaded_hash.lock().await = None;
         let turn_context = TurnInputContext {
             turn_id: prompt_turn_id,
-            origin: TurnOrigin::InitialPrompt,
             context_path: None,
         };
         let submit = adapter
@@ -759,11 +744,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
     while let Some(msg) = daemon_msg_rx.recv().await {
         *processing_since.lock().unwrap() = Some((daemon_message_desc(&msg), now_ms()));
         match msg {
-            DaemonToWorker::Message {
-                content,
-                turn_id,
-                origin,
-            } => {
+            DaemonToWorker::Message { content, turn_id } => {
                 info!(session = %init.session_id, %turn_id, "Message received, sending TurnStarted to coordinator");
                 handle_tui_prompt_override(&stdout, &analyzer_runtime).await;
                 let snapshot = latest_raw_screen.read().await.clone();
@@ -778,7 +759,6 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 *last_uploaded_hash.lock().await = None;
                 let turn_context = TurnInputContext {
                     turn_id: turn_id.clone(),
-                    origin,
                     context_path: None,
                 };
                 // Notify coordinator: a new turn has started (best-effort).

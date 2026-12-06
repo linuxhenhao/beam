@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use beam_core::{FinalOutputKind, TurnOrigin};
+use beam_core::FinalOutputKind;
 
 /// Immutable identity of the input being written. Adapters with a reliable
 /// transcript occurrence model use this to bind a completed assistant output
@@ -9,7 +9,6 @@ use beam_core::{FinalOutputKind, TurnOrigin};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnInputContext {
     pub turn_id: String,
-    pub origin: TurnOrigin,
     pub context_path: Option<PathBuf>,
 }
 

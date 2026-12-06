@@ -33,96 +33,13 @@ fn worker_final_output_dedupes_by_turn_id_instead_of_content() {
     session.closed_at = None;
     session.last_final_output_turn_id = Some("turn-1".to_string());
     session.last_final_output = Some("done".to_string());
-    let now = chrono::Utc::now();
 
     // turn-id match skips regardless of content passed
-    assert!(should_skip_worker_final_output(
-        &session, "turn-1", "anything", now
-    ));
+    assert!(should_skip_worker_final_output(&session, "turn-1"));
     // different turn-id passes
-    assert!(!should_skip_worker_final_output(
-        &session, "turn-2", "done", now
-    ));
+    assert!(!should_skip_worker_final_output(&session, "turn-2"));
     // empty turn-id passes
-    assert!(!should_skip_worker_final_output(&session, "", "done", now));
-}
-
-#[test]
-fn worker_final_output_skips_recent_explicit_same_content() {
-    let mut session = make_session("sess-explicit-recent");
-    session.status = SessionStatus::Active;
-    session.closed_at = None;
-    session.last_final_output = Some("hello world".to_string());
-    session.last_explicit_send_at = Some(chrono::Utc::now());
-
-    let now = chrono::Utc::now();
-    // recent explicit send with same content → skip
-    assert!(should_skip_worker_final_output(
-        &session,
-        "turn-3",
-        "hello world",
-        now
-    ));
-    // content normalised (trim) → still matches
-    assert!(should_skip_worker_final_output(
-        &session,
-        "turn-4",
-        "  hello world\n",
-        now
-    ));
-}
-
-#[test]
-fn worker_final_output_does_not_skip_different_content() {
-    let mut session = make_session("sess-explicit-different");
-    session.status = SessionStatus::Active;
-    session.closed_at = None;
-    session.last_final_output = Some("hello world".to_string());
-    session.last_explicit_send_at = Some(chrono::Utc::now());
-
-    let now = chrono::Utc::now();
-    // different content even with recent explicit send → pass through
-    assert!(!should_skip_worker_final_output(
-        &session,
-        "turn-5",
-        "other output",
-        now
-    ));
-}
-
-#[test]
-fn worker_final_output_does_not_skip_old_explicit_send() {
-    let mut session = make_session("sess-explicit-old");
-    session.status = SessionStatus::Active;
-    session.closed_at = None;
-    session.last_final_output = Some("hello world".to_string());
-    // explicit send was 20 minutes ago
-    session.last_explicit_send_at = Some(chrono::Utc::now() - chrono::Duration::minutes(20));
-
-    let now = chrono::Utc::now();
-    // older than 10-minute window → pass through even with same content
-    assert!(!should_skip_worker_final_output(
-        &session,
-        "turn-6",
-        "hello world",
-        now
-    ));
-}
-
-#[test]
-fn worker_final_output_no_explicit_marker_still_works() {
-    let mut session = make_session("sess-no-explicit");
-    session.status = SessionStatus::Active;
-    session.closed_at = None;
-    session.last_final_output = Some("output".to_string());
-    // no explicit marker set
-    session.last_explicit_send_at = None;
-
-    let now = chrono::Utc::now();
-    // without explicit marker, only turn-id dedupe applies (no match here)
-    assert!(!should_skip_worker_final_output(
-        &session, "turn-7", "output", now
-    ));
+    assert!(!should_skip_worker_final_output(&session, ""));
 }
 
 // ---- image inlining tests ----
@@ -290,21 +207,10 @@ async fn explicit_send_marks_current_turn_as_answered() {
     );
     assert_eq!(stored.last_final_output.as_deref(), Some("explicit reply"));
 
-    let now = chrono::Utc::now();
     // Same-turn worker final output is skipped even when its content differs.
-    assert!(should_skip_worker_final_output(
-        &stored,
-        "turn-explicit-1",
-        "different terminal text",
-        now
-    ));
+    assert!(should_skip_worker_final_output(&stored, "turn-explicit-1"));
     // Output from a later turn still goes through.
-    assert!(!should_skip_worker_final_output(
-        &stored,
-        "turn-explicit-2",
-        "different terminal text",
-        now
-    ));
+    assert!(!should_skip_worker_final_output(&stored, "turn-explicit-2"));
 
     // Unknown session → no turn to mark.
     assert_eq!(

@@ -126,7 +126,7 @@ fn send_build_rejects_conflicting_turn_identity() {
 }
 
 #[test]
-fn send_build_rejects_final_without_explicit_turn() {
+fn send_build_allows_final_without_explicit_turn() {
     let args = parse_send_args([
         "beam",
         "send",
@@ -136,11 +136,9 @@ fn send_build_rejects_final_without_explicit_turn() {
         "final",
     ])
     .expect("parse final without turn");
-    let err = build_send_request(args).expect_err("final without turn must fail");
-    assert!(
-        err.to_string().contains("requires --turn-id"),
-        "unexpected error: {err}"
-    );
+    let req = build_send_request(args).expect("final without turn uses the session turn");
+    assert_eq!(req.turn_id, None);
+    assert_eq!(req.response_kind, Some(ResponseKind::Final));
 }
 
 #[test]
