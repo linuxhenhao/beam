@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{backend_kind::BackendKind, config::ScreenAnalyzerConfig, session::AdoptedFrom};
+use crate::{backend_kind::BackendKind, session::AdoptedFrom};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -101,8 +101,6 @@ pub struct InitConfig {
     #[serde(default)]
     pub adopt_restored_from_metadata: bool,
     #[serde(default)]
-    pub screen_analyzer: ScreenAnalyzerConfig,
-    #[serde(default)]
     pub initial_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -126,6 +124,8 @@ pub struct InitConfig {
     pub herdr_workspace_id: Option<String>,
     #[serde(default)]
     pub herdr_pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_core_terminal: Option<String>,
     /// Worker generation reserved by the daemon before spawn. Every event the
     /// worker emits is wrapped with this value.
     pub worker_generation: u64,
@@ -159,6 +159,8 @@ pub enum WorkerToDaemon {
         herdr_workspace_id: Option<String>,
         #[serde(default)]
         herdr_pane_id: Option<String>,
+        #[serde(default)]
+        herdr_core_terminal: Option<String>,
     },
     PromptReady,
     ScreenUpdate {

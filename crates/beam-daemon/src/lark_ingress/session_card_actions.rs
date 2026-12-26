@@ -253,6 +253,7 @@ async fn handle_terminal_link(
             }
         }
         BackendKind::Herdr => state.config.web.herdr_terminal && session.herdr_pane_id.is_some(),
+        BackendKind::HerdrCore => false,
     };
     if !terminal_ready {
         return Ok(Json(build_lark_card_action_toast(

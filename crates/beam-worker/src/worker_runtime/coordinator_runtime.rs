@@ -224,7 +224,6 @@ pub(crate) async fn coordinator_loop(
     app_id: String,
     app_secret: String,
     display_mode: Arc<RwLock<DisplayMode>>,
-    analyzer_runtime: Arc<RwLock<AnalyzerRuntime>>,
     usage_limit_tracker: Arc<Mutex<UsageLimitTracker>>,
     last_uploaded_hash: Arc<Mutex<Option<String>>>,
     latest_raw_screen: Arc<RwLock<String>>,
@@ -368,12 +367,7 @@ pub(crate) async fn coordinator_loop(
                             backend.capture_viewport().await.unwrap_or_default()
                         };
 
-                    let analyzing = analyzer_runtime.read().await.is_analyzing;
-                    let base_status = if analyzing {
-                        ScreenStatus::Analyzing
-                    } else {
-                        ScreenStatus::Working
-                    };
+                    let base_status = ScreenStatus::Working;
                     let (status, usage_limit) =
                         usage_limit_tracker
                             .lock()
@@ -461,8 +455,7 @@ pub(crate) async fn coordinator_loop(
                 let screen =
                     capture_screen_cached(&latest_raw_screen, &backend).await;
 
-                let analyzing = analyzer_runtime.read().await.is_analyzing;
-                let base_status = if analyzing { ScreenStatus::Analyzing } else { ScreenStatus::Working };
+                let base_status = ScreenStatus::Working;
                 let (status, usage_limit) = usage_limit_tracker.lock().await.classify(&screen, base_status, now_ms());
                 // Dedup hash is based on rendered visual content (PNG
                 // bytes) — invisible control chars are ignored.
@@ -524,8 +517,7 @@ pub(crate) async fn coordinator_loop(
                 let screen =
                     capture_screen_cached(&latest_raw_screen, &backend).await;
 
-                let analyzing = analyzer_runtime.read().await.is_analyzing;
-                let base_status = if analyzing { ScreenStatus::Analyzing } else { ScreenStatus::Working };
+                let base_status = ScreenStatus::Working;
                 let (status, usage_limit) = usage_limit_tracker.lock().await.classify(&screen, base_status, now_ms());
                 // Dedup hash is based on rendered visual content (PNG
                 // bytes) — invisible control chars are ignored.
@@ -611,12 +603,7 @@ pub(crate) async fn coordinator_loop(
                             }
 
                             let screen = backend.capture_viewport().await.unwrap_or_default();
-                            let analyzing = analyzer_runtime.read().await.is_analyzing;
-                            let base_status = if analyzing {
-                                ScreenStatus::Analyzing
-                            } else {
-                                ScreenStatus::Working
-                            };
+                            let base_status = ScreenStatus::Working;
                             let (status, usage_limit) = usage_limit_tracker
                                 .lock()
                                 .await
@@ -666,8 +653,7 @@ pub(crate) async fn coordinator_loop(
 
                 let screen = backend.capture_viewport().await.unwrap_or_default();
 
-                let analyzing = analyzer_runtime.read().await.is_analyzing;
-                let base_status = if analyzing { ScreenStatus::Analyzing } else { ScreenStatus::Working };
+                let base_status = ScreenStatus::Working;
                 let (status, usage_limit) = usage_limit_tracker.lock().await.classify(&screen, base_status, now_ms());
                 // Dedup hash is based on rendered visual content (PNG
                 // bytes) — invisible control chars are ignored.

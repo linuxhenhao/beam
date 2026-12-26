@@ -148,7 +148,7 @@ pub(crate) async fn restart_session(
         prompt: req.prompt,
         prompt_turn_id,
         resume: false,
-        ..build_init_from_session(&session, &state.config, &state.bots).map_err(internal_error)?
+        ..build_init_from_session(&session, &state.bots).map_err(internal_error)?
     };
     spawn_worker(state.clone(), session, init)
         .await
@@ -202,7 +202,7 @@ pub(crate) async fn resume_session(
         prompt: req.prompt,
         prompt_turn_id,
         resume: true,
-        ..build_init_from_session(&session, &state.config, &state.bots).map_err(internal_error)?
+        ..build_init_from_session(&session, &state.bots).map_err(internal_error)?
     };
     spawn_worker(state.clone(), session.clone(), init)
         .await
@@ -260,6 +260,7 @@ pub(crate) async fn adopt_zellij_session(
         zellij_pane_id: Some(pane_id.clone()),
         herdr_workspace_id: None,
         herdr_pane_id: None,
+        herdr_core_terminal: None,
         original_cli_pid: candidate.cli_pid.unwrap_or(0),
         session_id: None,
         cli_id: Some(req.cli_id.clone()),
@@ -300,6 +301,7 @@ pub(crate) async fn adopt_zellij_session(
         herdr_session: None,
         herdr_workspace_id: None,
         herdr_pane_id: None,
+        herdr_core_terminal: None,
         title,
         chat_id: chat_id.clone(),
         chat_type: chat_type.clone(),
@@ -368,6 +370,7 @@ pub(crate) async fn adopt_zellij_session(
         herdr_session: None,
         herdr_workspace_id: None,
         herdr_pane_id: None,
+        herdr_core_terminal: None,
         title: session.title.clone(),
         chat_id: session.chat_id.clone(),
         root_message_id: session.root_message_id.clone(),
@@ -385,7 +388,6 @@ pub(crate) async fn adopt_zellij_session(
         owner_open_id: req.owner_open_id,
         adopted_from: Some(adopted_from),
         adopt_restored_from_metadata: false,
-        screen_analyzer: state.config.screen_analyzer.clone(),
         bot_name: None,
         bot_open_id: None,
         disable_cli_bypass: false,
@@ -454,9 +456,22 @@ pub(crate) async fn ensure_worker_for_session(state: &AppState, session_id: &str
                 anyhow::bail!("adopted herdr session is missing workspace id");
             }
         }
+        BackendKind::HerdrCore => {
+            if let Some(terminal) = session.herdr_core_terminal.as_deref() {
+                let alive = crate::herdr_lifecycle::mux_target_alive(&session).await;
+                if !alive {
+                    anyhow::bail!(
+                        "adopted herdr-core terminal {} no longer exists; re-run /adopt",
+                        terminal
+                    );
+                }
+            } else {
+                anyhow::bail!("adopted herdr-core session is missing terminal address");
+            }
+        }
     }
 
-    let init = build_init_from_session(&session, &state.config, &state.bots)?;
+    let init = build_init_from_session(&session, &state.bots)?;
     spawn_worker(state.clone(), session, init).await
 }
 
@@ -587,6 +602,21 @@ pub(crate) async fn dispatch_event_outcome(
         }
         LarkEventOutcome::AdoptHerdr { target } => {
             crate::herdr_adopt::dispatch_herdr_adopt_reply(
+                state,
+                bot,
+                message_id,
+                app_id,
+                chat_id,
+                parsed.chat_type.clone(),
+                *scope,
+                parsed.thread_id.clone(),
+                parsed.sender_open_id.clone(),
+                &target,
+            )
+            .await
+        }
+        LarkEventOutcome::AdoptHerdrCore { target } => {
+            crate::herdr_core_adopt::dispatch_herdr_core_adopt_reply(
                 state,
                 bot,
                 message_id,

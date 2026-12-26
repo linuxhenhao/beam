@@ -1,0 +1,5 @@
+{
+  "name": "beam-bridge",
+  "version": "0.1.0",
+  "description": "Bridge Antigravity interactive questions and confirmations to Feishu via Beam."
+}

@@ -32,19 +32,23 @@ pub(crate) fn apply_ready_identity(
     backend_kind: BackendKind,
     herdr_workspace_id: Option<String>,
     herdr_pane_id: Option<String>,
+    herdr_core_terminal: Option<String>,
     terminal_url: Option<String>,
 ) {
     session.backend_kind = backend_kind;
-    // Herdr readiness and turn-card delivery latch on these ids (see
-    // `worker_ready_reported` / `session_card_ready`), and the adopt path
+    // Herdr / HerdrCore readiness and turn-card delivery latch on these ids
+    // (see `worker_ready_reported` / `session_card_ready`), and the adopt path
     // stores them before the worker ever starts. A worker that attaches to an
-    // existing pane may report `None`, so only overwrite what was actually
-    // provided: erasing identity is never the right answer.
+    // existing pane/terminal may report `None`, so only overwrite what was
+    // actually provided: erasing identity is never the right answer.
     if herdr_workspace_id.is_some() {
         session.herdr_workspace_id = herdr_workspace_id;
     }
     if herdr_pane_id.is_some() {
         session.herdr_pane_id = herdr_pane_id;
+    }
+    if herdr_core_terminal.is_some() {
+        session.herdr_core_terminal = herdr_core_terminal;
     }
     if backend_kind == BackendKind::Zellij {
         session.terminal_url = terminal_url;
@@ -125,6 +129,7 @@ mod tests {
             zellij_pane_id: None,
             herdr_workspace_id: Some("w8".to_string()),
             herdr_pane_id: Some("w8:p1".to_string()),
+            herdr_core_terminal: None,
             original_cli_pid: 2150974,
             session_id: None,
             cli_id: Some("traex".to_string()),
@@ -140,7 +145,7 @@ mod tests {
         // An adopted observe worker reports no ids (it has no managed handle);
         // the ids stored at adopt time must survive Ready.
         let mut session = adopted_herdr_session("adopt-ready-none");
-        apply_ready_identity(&mut session, BackendKind::Herdr, None, None, None);
+        apply_ready_identity(&mut session, BackendKind::Herdr, None, None, None, None);
         assert_eq!(session.herdr_workspace_id.as_deref(), Some("w8"));
         assert_eq!(session.herdr_pane_id.as_deref(), Some("w8:p1"));
         assert!(
@@ -158,6 +163,7 @@ mod tests {
             Some("w9".to_string()),
             Some("w9:p4".to_string()),
             None,
+            None,
         );
         assert_eq!(session.herdr_workspace_id.as_deref(), Some("w9"));
         assert_eq!(session.herdr_pane_id.as_deref(), Some("w9:p4"));
@@ -172,6 +178,7 @@ mod tests {
             BackendKind::Herdr,
             None,
             Some("w8:p7".to_string()),
+            None,
             None,
         );
         assert_eq!(session.herdr_workspace_id.as_deref(), Some("w8"));

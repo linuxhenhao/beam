@@ -280,13 +280,22 @@ impl OpenCodeState {
         self.cli_session_id = Some(source.session_id.clone());
         self.expected_session_id = Some(source.session_id.clone());
 
-        backend.send_text(content).await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        backend.send_enter().await?;
-        let confirmed = confirm_submit_loop(backend, || {
-            opencode_submit_confirmed(&source, base_offset, content)
-        })
-        .await?;
+        let confirmed = if let Some(res) = backend.send_message_atomic(content).await {
+            res?;
+            let _ = crate::adapter::confirm_submit_poll_only(|| {
+                opencode_submit_confirmed(&source, base_offset, content)
+            })
+            .await?;
+            true
+        } else {
+            backend.send_text(content).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            backend.send_enter().await?;
+            confirm_submit_loop(backend, || {
+                opencode_submit_confirmed(&source, base_offset, content)
+            })
+            .await?
+        };
         if confirmed {
             if let Some(context) = context {
                 push_pending_input(

@@ -12,6 +12,7 @@ pub(crate) fn session_card_ready(session: &Session) -> bool {
         BackendKind::Herdr => {
             session.herdr_workspace_id.is_some() && session.herdr_pane_id.is_some()
         }
+        BackendKind::HerdrCore => session.herdr_core_terminal.is_some(),
     }
 }
 
@@ -22,9 +23,16 @@ pub(crate) fn build_adopt_already_attached_reply(session: &Session) -> String {
     };
     let cli_name = adopted.cli_id.as_deref().unwrap_or("cli");
     let pane = adopted
-        .tmux_target
+        .herdr_core_terminal
         .as_deref()
-        .map(str::to_string)
+        .map(|addr| format!("hc:{addr}"))
+        .or_else(|| {
+            adopted
+                .herdr_pane_id
+                .as_deref()
+                .map(|pane_id| format!("herdr:{pane_id}"))
+        })
+        .or_else(|| adopted.tmux_target.as_deref().map(str::to_string))
         .or_else(|| {
             adopted
                 .zellij_session
@@ -94,6 +102,35 @@ pub(crate) fn append_herdr_adopt_post_content(
             "tag": "code_block",
             "language": "PlainText",
             "text": format!("/adopt herdr:{}", item.pane_id),
+        }]));
+    }
+    value.to_string()
+}
+
+/// Append Herdr Core (`hc`) adopt candidates to an existing adopt-list post.
+pub(crate) fn append_herdr_core_adopt_post_content(
+    existing: String,
+    items: &[crate::herdr_core_adopt::HerdrCoreAdoptCandidate],
+) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&existing).expect("existing adopt post is valid json");
+    let content = value
+        .pointer_mut("/zh_cn/content")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("adopt post content array");
+    content.push(serde_json::json!([{
+        "tag": "text",
+        "text": "Available herdr-core (hc) terminals (copy a command block and send it to adopt):",
+    }]));
+    for item in items {
+        content.push(serde_json::json!([{
+            "tag": "text",
+            "text": format!("{}  {}", item.title, item.cwd),
+        }]));
+        content.push(serde_json::json!([{
+            "tag": "code_block",
+            "language": "PlainText",
+            "text": format!("/adopt hc:{}", item.address),
         }]));
     }
     value.to_string()

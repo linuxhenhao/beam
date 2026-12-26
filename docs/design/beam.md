@@ -410,7 +410,6 @@ idle detector：
 当前仓库也已经有更完整的能力接线，包括：
 
 - usage limit classifier / retry-ready 状态。
-- screen analyzer 配置。
 - screenshot upload。
 
 ## 13. Transcript Bridge

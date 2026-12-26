@@ -1,4 +1,4 @@
-use super::{ApiClient, daemon_log_path, find_runtime};
+use super::{ApiClient, build_http_transport, daemon_log_path, find_runtime};
 use crate::*;
 use anyhow::{Context, Result, bail};
 
@@ -7,6 +7,12 @@ pub(crate) fn current_exe() -> Result<PathBuf> {
 }
 
 pub(crate) fn daemon_state_is_live(paths: &BeamPaths) -> bool {
+    #[cfg(unix)]
+    if paths.daemon_socket().exists()
+        && std::os::unix::net::UnixStream::connect(paths.daemon_socket()).is_ok()
+    {
+        return true;
+    }
     let runtime = match find_runtime(paths) {
         Ok(runtime) => runtime,
         Err(_) => return false,
@@ -52,10 +58,9 @@ pub(crate) fn spawn_background_daemon(exe: &Path, paths: &BeamPaths) -> Result<(
 }
 
 pub(crate) async fn wait_for_health(paths: &BeamPaths) -> Result<ApiHealth> {
-    let client = Client::new();
     for _ in 0..40 {
-        if let Ok(runtime) = find_runtime(paths) {
-            let url = format!("http://{}/health", runtime.api_addr);
+        if let Ok((client, base)) = build_http_transport(paths) {
+            let url = format!("{}/health", base);
             if let Ok(resp) = client.get(&url).send().await
                 && resp.status().is_success()
             {

@@ -55,6 +55,13 @@ pub trait SessionBackend: Send + Sync {
     async fn paste_text(&self, text: &str) -> Result<()>;
     async fn write_raw(&self, text: &str) -> Result<()>;
     async fn raw_input(&self, text: &str) -> Result<()>;
+    /// Optional atomic paste-and-submit path for backends whose native input
+    /// primitive submits in one call (such as `herdr-core`'s `hc send`).
+    /// Returns `None` by default so adapters keep their standard
+    /// `send_text`/`paste_text` + `send_enter` flow.
+    async fn send_message_atomic(&self, _text: &str) -> Option<Result<()>> {
+        None
+    }
     /// Capture the visible viewport only (current pane dimensions).
     async fn capture_viewport(&self) -> Result<String>;
     /// Capture the last visible screen (alias for capture_viewport by default).
@@ -69,12 +76,14 @@ pub trait SessionBackend: Send + Sync {
 }
 
 pub(crate) mod herdr;
+pub(crate) mod herdr_core;
 mod observe;
 pub(crate) mod select;
 mod subscribe;
 mod zellij;
 
 pub use herdr::{HerdrBackend, HerdrObserveBackend};
+pub use herdr_core::HerdrCoreObserveBackend;
 pub use observe::ZellijObserveBackend;
 pub use zellij::ZellijBackend;
 

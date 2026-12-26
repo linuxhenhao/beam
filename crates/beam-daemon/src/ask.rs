@@ -110,6 +110,22 @@ async fn persist_ask_pending_now(
     .await;
 }
 
+/// Return `true` when an actionable L1 AskCard is already pending for
+/// `session_id`: the card was delivered, the local waiter is still live, and
+/// the request's own timeout has not elapsed.
+pub(crate) async fn has_pending_ask_for_session(state: &AppState, session_id: &str) -> bool {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let pending = state.ask_pending.lock().await;
+    pending.values().any(|entry| {
+        let live_waiter = entry.tx.as_ref().is_some_and(|tx| !tx.is_closed());
+        let timeout_ms = i64::try_from(entry.request.timeout_ms).unwrap_or(i64::MAX);
+        entry.request.session_id == session_id
+            && entry.card_message_id.is_some()
+            && live_waiter
+            && now_ms.saturating_sub(entry.created_at_ms) <= timeout_ms
+    })
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 struct AskRequestBody {
     #[serde(rename = "sessionId")]
@@ -597,6 +613,7 @@ mod tests {
                     herdr_session: None,
                     herdr_workspace_id: None,
                     herdr_pane_id: None,
+                    herdr_core_terminal: None,
                     title: "test".to_string(),
                     chat_id: "chat-1".to_string(),
                     root_message_id: "root-1".to_string(),
@@ -823,5 +840,102 @@ mod tests {
             "expected TimedOut, got {:?}",
             ask_result
         );
+    }
+
+    #[tokio::test]
+    async fn has_pending_ask_for_session_reflects_live_pending_entries() {
+        let state = make_state(Some("ou_owner"), vec![]);
+        assert!(!has_pending_ask_for_session(&state, "sess-1").await);
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (tx_live, _rx_live) = tokio::sync::oneshot::channel::<AskResult>();
+        let (tx_expired, _rx_expired) = tokio::sync::oneshot::channel::<AskResult>();
+        let (tx_no_card, _rx_no_card) = tokio::sync::oneshot::channel::<AskResult>();
+        let (tx_long, _rx_long) = tokio::sync::oneshot::channel::<AskResult>();
+        let (tx_closed, rx_closed) = tokio::sync::oneshot::channel::<AskResult>();
+        drop(rx_closed);
+        let make_entry = |session_id: &str,
+                          nonce: &str,
+                          card_message_id: Option<&str>,
+                          tx: Option<tokio::sync::oneshot::Sender<AskResult>>,
+                          timeout_ms: u64,
+                          created_at_ms: i64| AskPendingEntry {
+            request: AskRequest {
+                session_id: session_id.to_string(),
+                chat_id: "chat-1".to_string(),
+                lark_app_id: "app-1".to_string(),
+                root_message_id: None,
+                questions: vec![],
+                timeout_ms,
+                approvers: Default::default(),
+            },
+            nonce: nonce.to_string(),
+            selections: vec![],
+            card_message_id: card_message_id.map(ToOwned::to_owned),
+            tx,
+            created_at_ms,
+        };
+        {
+            let mut pending = state.ask_pending.lock().await;
+            pending.insert(
+                "ask-live".to_string(),
+                make_entry(
+                    "sess-1",
+                    "n1",
+                    Some("card-1"),
+                    Some(tx_live),
+                    10_000,
+                    now_ms,
+                ),
+            );
+            pending.insert(
+                "ask-expired".to_string(),
+                make_entry(
+                    "sess-2",
+                    "n2",
+                    Some("card-2"),
+                    Some(tx_expired),
+                    10_000,
+                    now_ms - 11_000,
+                ),
+            );
+            pending.insert(
+                "ask-restored".to_string(),
+                make_entry("sess-3", "n3", Some("card-3"), None, 10_000, now_ms),
+            );
+            pending.insert(
+                "ask-no-card".to_string(),
+                make_entry("sess-4", "n4", None, Some(tx_no_card), 10_000, now_ms),
+            );
+            pending.insert(
+                "ask-long-live".to_string(),
+                make_entry(
+                    "sess-5",
+                    "n5",
+                    Some("card-5"),
+                    Some(tx_long),
+                    3_600_000,
+                    now_ms - ASK_PENDING_TTL_MS - 60_000,
+                ),
+            );
+            pending.insert(
+                "ask-closed".to_string(),
+                make_entry(
+                    "sess-6",
+                    "n6",
+                    Some("card-6"),
+                    Some(tx_closed),
+                    10_000,
+                    now_ms,
+                ),
+            );
+        }
+
+        assert!(has_pending_ask_for_session(&state, "sess-1").await);
+        assert!(!has_pending_ask_for_session(&state, "sess-2").await);
+        assert!(!has_pending_ask_for_session(&state, "sess-3").await);
+        assert!(!has_pending_ask_for_session(&state, "sess-4").await);
+        assert!(has_pending_ask_for_session(&state, "sess-5").await);
+        assert!(!has_pending_ask_for_session(&state, "sess-6").await);
     }
 }

@@ -248,38 +248,50 @@ impl GrokState {
             .map(|path| file_size(path.as_path()))
             .unwrap_or(0);
 
-        let lines: Vec<&str> = content.split('\n').collect();
-        for (index, line) in lines.iter().enumerate() {
-            if !line.is_empty() {
-                backend.send_text(line).await?;
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-            if index < lines.len() - 1 {
-                backend.send_special_keys(&["M-Enter".to_string()]).await?;
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let draft_fgs = sample_draft_fgs(
-            &backend.capture_viewport().await.unwrap_or_default(),
-            BOXED_COMPOSER,
-        );
-        backend.send_enter().await?;
-
-        let confirmed = confirm_typed_submit(
-            backend,
-            BOXED_COMPOSER,
-            &draft_fgs,
-            "enter",
-            || {
+        let confirmed = if let Some(res) = backend.send_message_atomic(content).await {
+            res?;
+            let _ = crate::adapter::confirm_submit_poll_only(|| {
                 let Some(path) = resolve_transcript_path(self) else {
                     return Ok(false);
                 };
                 grok_submit_confirmed(&path, base_size, content)
-            },
-            || backend.send_enter(),
-        )
-        .await?;
+            })
+            .await?;
+            true
+        } else {
+            let lines: Vec<&str> = content.split('\n').collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !line.is_empty() {
+                    backend.send_text(line).await?;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                if index < lines.len() - 1 {
+                    backend.send_special_keys(&["M-Enter".to_string()]).await?;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let draft_fgs = sample_draft_fgs(
+                &backend.capture_viewport().await.unwrap_or_default(),
+                BOXED_COMPOSER,
+            );
+            backend.send_enter().await?;
+
+            confirm_typed_submit(
+                backend,
+                BOXED_COMPOSER,
+                &draft_fgs,
+                "enter",
+                || {
+                    let Some(path) = resolve_transcript_path(self) else {
+                        return Ok(false);
+                    };
+                    grok_submit_confirmed(&path, base_size, content)
+                },
+                || backend.send_enter(),
+            )
+            .await?
+        };
 
         if confirmed {
             if let Some(path) = resolve_transcript_path(self) {

@@ -191,6 +191,7 @@ pub(crate) async fn adopt_herdr_pane(
         zellij_pane_id: None,
         herdr_workspace_id: Some(candidate.workspace_id.clone()),
         herdr_pane_id: Some(candidate.pane_id.clone()),
+        herdr_core_terminal: None,
         original_cli_pid: candidate.cli_pid.unwrap_or(0),
         session_id: None,
         cli_id: Some(cli_id.to_string()),
@@ -214,6 +215,7 @@ pub(crate) async fn adopt_herdr_pane(
         herdr_session: Some(state.config.herdr.session.clone()),
         herdr_workspace_id: adopted_from.herdr_workspace_id.clone(),
         herdr_pane_id: adopted_from.herdr_pane_id.clone(),
+        herdr_core_terminal: None,
         title: title.unwrap_or_else(|| format!("adopt {}", candidate.pane_id)),
         chat_id: chat_id.clone(),
         chat_type: chat_type.clone(),
@@ -282,6 +284,7 @@ pub(crate) async fn adopt_herdr_pane(
         herdr_session: Some(state.config.herdr.session.clone()),
         herdr_workspace_id: adopted_from.herdr_workspace_id.clone(),
         herdr_pane_id: adopted_from.herdr_pane_id.clone(),
+        herdr_core_terminal: None,
         title: session.title.clone(),
         chat_id: session.chat_id.clone(),
         root_message_id: session.root_message_id.clone(),
@@ -299,7 +302,6 @@ pub(crate) async fn adopt_herdr_pane(
         owner_open_id,
         adopted_from: Some(adopted_from),
         adopt_restored_from_metadata: false,
-        screen_analyzer: state.config.screen_analyzer.clone(),
         bot_name: None,
         bot_open_id: None,
         disable_cli_bypass: false,
@@ -368,7 +370,7 @@ pub(crate) async fn dispatch_herdr_adopt_reply(
 }
 
 /// Dispatch handler for `LarkEventOutcome::AdoptList`: list zellij sessions
-/// plus (when herdr is available) herdr panes in one post.
+/// plus (when available) herdr panes and herdr-core terminals in one post.
 pub(crate) async fn dispatch_adopt_list_reply(
     state: &AppState,
     bot: &BotConfig,
@@ -376,26 +378,35 @@ pub(crate) async fn dispatch_adopt_list_reply(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let items = discover_zellij_adopt_candidates();
     let herdr_items = discover_herdr_adopt_candidates();
+    let hc_items = crate::herdr_core_adopt::discover_herdr_core_adopt_candidates();
     debug!(
-        "adopt list candidates zellij={} herdr={}",
+        "adopt list candidates zellij={} herdr={} herdr_core={}",
         items.len(),
-        herdr_items.len()
+        herdr_items.len(),
+        hc_items.len()
     );
-    if items.is_empty() && herdr_items.is_empty() {
+    if items.is_empty() && herdr_items.is_empty() && hc_items.is_empty() {
         if let Err(err) = lark_reply_message(
             state,
             bot,
             message_id,
-            "no zellij sessions or herdr panes available for adoption",
+            "no zellij sessions, herdr panes, or herdr-core terminals available for adoption",
         )
         .await
         {
             error!("adopt list empty reply failed: {}", err);
         }
     } else {
-        let mut post = build_zellij_adopt_post_content(&items);
+        let mut post = if items.is_empty() {
+            serde_json::json!({ "zh_cn": { "title": "", "content": [] } }).to_string()
+        } else {
+            build_zellij_adopt_post_content(&items)
+        };
         if !herdr_items.is_empty() {
             post = append_herdr_adopt_post_content(post, &herdr_items);
+        }
+        if !hc_items.is_empty() {
+            post = append_herdr_core_adopt_post_content(post, &hc_items);
         }
         match lark_reply_post_message(state, bot, message_id, &post).await {
             Ok(msg_id) => debug!("adopt list reply sent: {}", msg_id),

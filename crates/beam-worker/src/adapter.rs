@@ -338,6 +338,20 @@ pub(crate) async fn confirm_submit_loop_with_interval(
     Ok(false)
 }
 
+/// Poll `confirm` up to 4 times without re-sending Enter. Used when the
+/// backend already submitted text atomically (e.g. `herdr-core`'s `hc send`),
+/// so adapters still capture session/transcript bindings without risking
+/// duplicate submits.
+pub async fn confirm_submit_poll_only(mut confirm: impl FnMut() -> Result<bool>) -> Result<bool> {
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if confirm()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How often the TUI-ready gate polls the CLI viewport.
 pub(crate) const TUI_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Upper bound for the TUI-ready gate. Matches the kimi live-test window.
@@ -547,7 +561,7 @@ pub(crate) mod test_support {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
-    use beam_core::{InitConfig, ScreenAnalyzerConfig};
+    use beam_core::InitConfig;
 
     pub(crate) use super::home_test_lock;
 
@@ -561,6 +575,7 @@ pub(crate) mod test_support {
             herdr_session: None,
             herdr_workspace_id: None,
             herdr_pane_id: None,
+            herdr_core_terminal: None,
             title: "title".to_string(),
             chat_id: "chat".to_string(),
             root_message_id: "root".to_string(),
@@ -578,7 +593,6 @@ pub(crate) mod test_support {
             owner_open_id: None,
             adopted_from: None,
             adopt_restored_from_metadata: false,
-            screen_analyzer: ScreenAnalyzerConfig::default(),
             initial_prompt: None,
             model: None,
             locale: None,

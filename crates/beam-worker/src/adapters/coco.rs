@@ -209,10 +209,6 @@ impl CoCoState {
     ) -> Result<SubmitResult> {
         let base_byte = file_size(&self.history_path);
 
-        backend.paste_text(content).await?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        backend.send_enter().await?;
-
         let mut confirm = || -> Result<bool> {
             match coco_history_match(&self.history_path, base_byte, content)? {
                 Some(session_id) => {
@@ -222,10 +218,21 @@ impl CoCoState {
                 None => Ok(false),
             }
         };
-        let mut confirmed = confirm_submit_loop(backend, &mut confirm).await?;
-        if !confirmed {
-            confirmed = confirm()?;
-        }
+        let confirmed = if let Some(res) = backend.send_message_atomic(content).await {
+            res?;
+            let _ = crate::adapter::confirm_submit_poll_only(&mut confirm).await?;
+            true
+        } else {
+            backend.paste_text(content).await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            backend.send_enter().await?;
+
+            let mut ok = confirm_submit_loop(backend, &mut confirm).await?;
+            if !ok {
+                ok = confirm()?;
+            }
+            ok
+        };
         if confirmed {
             if let Some(context) = context {
                 push_pending_input(
@@ -472,6 +479,7 @@ mod tests {
                 zellij_pane_id: None,
                 herdr_workspace_id: None,
                 herdr_pane_id: None,
+                herdr_core_terminal: None,
                 original_cli_pid: 1,
                 session_id: None,
                 cli_id: Some("coco".to_string()),

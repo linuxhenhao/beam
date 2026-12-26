@@ -1,9 +1,10 @@
 use crate::cli_commands::{
     BotInfoEntry, active_sessions, apply_daemon_backend_choice, bin_candidates_for_cli_id,
     build_send_request, default_cli_args_for_cli_id, discover_session_id_from_pid,
-    format_bot_info_entries_for_cli, format_duration, parse_cgroup_slice_input,
-    parse_cli_args_input, parse_mention, parse_migrate_flags, resolve_allowed_users,
-    setup_backup_file, setup_prompts_cgroup_slice, validate_simulate_lark_message_args,
+    discover_session_id_with_env, format_bot_info_entries_for_cli, format_duration,
+    parse_cgroup_slice_input, parse_cli_args_input, parse_mention, parse_migrate_flags,
+    resolve_allowed_users, setup_backup_file, setup_prompts_cgroup_slice,
+    validate_simulate_lark_message_args,
 };
 use crate::{Cli, Command, SendArgs, SessionCommand, SimulateCommand};
 use beam_core::{BeamPaths, SessionStatus, SessionSummary};
@@ -291,6 +292,101 @@ fn discover_session_id_errors_without_env_or_marker() {
         err.to_string()
             .contains("could not infer session id from BEAM_SESSION_ID or cli pid markers")
     );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn discover_session_id_matches_active_herdr_core_and_herdr_pane() {
+    let root = temp_root("mux-discovery");
+    let paths = paths_for(&root);
+    fs::create_dir_all(paths.sessions_dir()).expect("create sessions dir");
+
+    let sessions = serde_json::json!({
+        "sess-closed-t1": {
+            "session_id": "sess-closed-t1",
+            "title": "closed",
+            "chat_id": "oc_1",
+            "root_message_id": "om_1",
+            "lark_app_id": "cli_1",
+            "working_dir": "/tmp",
+            "cli_id": "codex",
+            "cli_bin": "codex",
+            "scope": "thread",
+            "status": "closed",
+            "worker_pid": null,
+            "worker_unresponsive": false,
+            "terminal_url": null,
+            "backend_kind": "herdr_core",
+            "herdr_core_terminal": "t1",
+            "worker_generation": 0,
+            "created_at": "2026-12-26T08:00:00Z",
+            "updated_at": "2026-12-26T08:00:00Z"
+        },
+        "sess-active-t1": {
+            "session_id": "sess-active-t1",
+            "title": "active hc",
+            "chat_id": "oc_1",
+            "root_message_id": "om_2",
+            "lark_app_id": "cli_1",
+            "working_dir": "/tmp",
+            "cli_id": "codex",
+            "cli_bin": "codex",
+            "scope": "thread",
+            "status": "active",
+            "worker_pid": null,
+            "worker_unresponsive": false,
+            "terminal_url": null,
+            "backend_kind": "herdr_core",
+            "herdr_core_terminal": "t1",
+            "worker_generation": 0,
+            "created_at": "2026-12-26T09:00:00Z",
+            "updated_at": "2026-12-26T09:00:00Z"
+        },
+        "sess-active-herdr": {
+            "session_id": "sess-active-herdr",
+            "title": "active herdr",
+            "chat_id": "oc_1",
+            "root_message_id": "om_3",
+            "lark_app_id": "cli_1",
+            "working_dir": "/tmp",
+            "cli_id": "claude",
+            "cli_bin": "claude",
+            "scope": "thread",
+            "status": "active",
+            "worker_pid": null,
+            "worker_unresponsive": false,
+            "terminal_url": null,
+            "backend_kind": "herdr",
+            "herdr_pane_id": "w1:p2",
+            "worker_generation": 0,
+            "created_at": "2026-12-26T09:05:00Z",
+            "updated_at": "2026-12-26T09:05:00Z"
+        }
+    });
+    fs::write(
+        paths.session_store_json(),
+        serde_json::to_string_pretty(&sessions).unwrap(),
+    )
+    .expect("write sessions.json");
+
+    let by_hc = discover_session_id_with_env(&paths, 999999, None, Some("t1"), None)
+        .expect("resolve via HC_TERMINAL_ID");
+    assert_eq!(by_hc, "sess-active-t1");
+
+    let by_herdr = discover_session_id_with_env(&paths, 999999, None, None, Some("w1:p2"))
+        .expect("resolve via HERDR_PANE_ID");
+    assert_eq!(by_herdr, "sess-active-herdr");
+
+    let by_explicit = discover_session_id_with_env(
+        &paths,
+        999999,
+        Some("explicit-sess"),
+        Some("t1"),
+        Some("w1:p2"),
+    )
+    .expect("explicit BEAM_SESSION_ID wins");
+    assert_eq!(by_explicit, "explicit-sess");
+
     let _ = fs::remove_dir_all(root);
 }
 

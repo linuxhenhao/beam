@@ -202,6 +202,10 @@ pub(crate) async fn create_session_internal_with_ids(
         herdr_session: herdr_session.clone(),
         herdr_workspace_id: None,
         herdr_pane_id: None,
+        herdr_core_terminal: spec
+            .adopted_from
+            .as_ref()
+            .and_then(|a| a.herdr_core_terminal.clone()),
         title: spec.title.clone(),
         chat_id: spec.chat_id.clone(),
         chat_type: spec.chat_type.clone(),
@@ -267,6 +271,7 @@ pub(crate) async fn create_session_internal_with_ids(
         herdr_session,
         herdr_workspace_id: None,
         herdr_pane_id: None,
+        herdr_core_terminal: session.herdr_core_terminal.clone(),
         title: spec.title,
         chat_id: spec.chat_id,
         root_message_id: spec.root_message_id,
@@ -288,7 +293,6 @@ pub(crate) async fn create_session_internal_with_ids(
         owner_open_id: spec.owner_open_id,
         adopted_from: spec.adopted_from,
         adopt_restored_from_metadata: false,
-        screen_analyzer: state.config.screen_analyzer.clone(),
         bot_name: bot_name.clone(),
         bot_open_id: bot_open_id.clone(),
         disable_cli_bypass: false,

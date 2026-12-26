@@ -90,6 +90,7 @@ pub(crate) fn worker_ready_reported(session: &Session) -> bool {
         || (session.backend_kind == BackendKind::Herdr
             && session.herdr_workspace_id.is_some()
             && session.herdr_pane_id.is_some())
+        || (session.backend_kind == BackendKind::HerdrCore && session.herdr_core_terminal.is_some())
         || session.status != SessionStatus::Active
 }
 
@@ -215,7 +216,14 @@ mod tests {
         session.herdr_workspace_id = Some("w8".to_string());
         session.herdr_pane_id = Some("w8:p1".to_string());
         session.root_message_id = root_message_id.clone();
-        crate::backend::apply_ready_identity(&mut session, BackendKind::Herdr, None, None, None);
+        crate::backend::apply_ready_identity(
+            &mut session,
+            BackendKind::Herdr,
+            None,
+            None,
+            None,
+            None,
+        );
         state
             .sessions
             .lock()

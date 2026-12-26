@@ -229,10 +229,6 @@ impl GeminiState {
             .map(|path| gemini_existing_source_keys(path))
             .unwrap_or_default();
 
-        backend.send_text(content).await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        backend.send_enter().await?;
-
         let mut confirm = || -> Result<bool> {
             let Some(path) =
                 current_gemini_transcript_path().or_else(latest_gemini_transcript_path)
@@ -241,10 +237,20 @@ impl GeminiState {
             };
             gemini_submit_confirmed(&path, base_size, content)
         };
-        let mut confirmed = confirm_submit_loop(backend, &mut confirm).await?;
-        if !confirmed {
-            confirmed = confirm()?;
-        }
+        let confirmed = if let Some(res) = backend.send_message_atomic(content).await {
+            res?;
+            let _ = crate::adapter::confirm_submit_poll_only(&mut confirm).await?;
+            true
+        } else {
+            backend.send_text(content).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            backend.send_enter().await?;
+            let mut ok = confirm_submit_loop(backend, &mut confirm).await?;
+            if !ok {
+                ok = confirm()?;
+            }
+            ok
+        };
 
         if confirmed {
             if let Some(context) = context {
@@ -861,6 +867,7 @@ mod tests {
                 zellij_pane_id: None,
                 herdr_workspace_id: None,
                 herdr_pane_id: None,
+                herdr_core_terminal: None,
                 original_cli_pid: 1,
                 session_id: None,
                 cli_id: Some("gemini".to_string()),

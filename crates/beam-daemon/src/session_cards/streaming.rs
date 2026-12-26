@@ -223,6 +223,20 @@ pub(crate) fn build_streaming_card(
                 "en_us": "attach with: `herdr agent attach`",
             }
         }));
+    } else if session.backend_kind == BackendKind::HerdrCore {
+        let cmd = session
+            .herdr_core_terminal
+            .as_deref()
+            .map(|addr| format!("hc attach {addr}"))
+            .unwrap_or_else(|| "hc attach".to_string());
+        elements.push(serde_json::json!({
+            "tag": "markdown",
+            "content": format!("attach with: `{cmd}`"),
+            "i18n_content": {
+                "zh_cn": format!("用 `{cmd}` 连接终端"),
+                "en_us": format!("attach with: `{cmd}`"),
+            }
+        }));
     }
     if status == "limited"
         && session

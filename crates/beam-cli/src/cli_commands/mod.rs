@@ -18,8 +18,8 @@ pub(crate) use daemon::{
     wait_for_health,
 };
 pub(crate) use hook::{
-    ApiClient, api_client, cmd_hook, discover_session_id, find_runtime, read_send_content,
-    resolve_cli_session_id,
+    ApiClient, api_client, build_http_transport, cmd_hook, discover_session_id, find_runtime,
+    read_send_content, resolve_cli_session_id,
 };
 pub(crate) use migration::cmd_migrate;
 pub(crate) use preferences::{ask_line, cmd_lang, cmd_voice};
@@ -32,7 +32,7 @@ pub(crate) use bot_registry::{BotInfoEntry, format_bot_info_entries_for_cli};
 #[cfg(test)]
 pub(crate) use daemon::{active_sessions, format_duration};
 #[cfg(test)]
-pub(crate) use hook::discover_session_id_from_pid;
+pub(crate) use hook::{discover_session_id_from_pid, discover_session_id_with_env};
 #[cfg(test)]
 pub(crate) use migration::parse_migrate_flags;
 #[cfg(test)]
@@ -48,6 +48,13 @@ pub(crate) async fn run(command: Command) -> Result<()> {
     match command {
         Command::InternalDaemon => {
             let exe = current_exe()?;
+            // Keep CLI ask/permission hook bridges (Claude, OpenCode,
+            // Antigravity plugin) in sync with this binary on every daemon
+            // start. Writes are idempotent; failures must not block startup.
+            match crate::hook_setup::install_hooks_report() {
+                Ok(paths) => tracing::info!(count = paths.len(), "cli hook bridges ensured"),
+                Err(err) => tracing::warn!(error = %err, "cli hook bridge install had errors"),
+            }
             beam_daemon::run(
                 BeamPaths::discover()?,
                 beam_daemon::RunOptions { worker_exe: exe },

@@ -135,6 +135,10 @@ impl BeamPaths {
         self.run_dir().join("daemon.json")
     }
 
+    pub fn daemon_socket(&self) -> PathBuf {
+        self.run_dir().join("daemon.sock")
+    }
+
     pub fn daemon_log(&self) -> PathBuf {
         self.logs_dir().join("daemon.log")
     }

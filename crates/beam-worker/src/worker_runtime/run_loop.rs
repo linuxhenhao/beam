@@ -152,6 +152,10 @@ pub async fn run(init: InitConfig) -> Result<()> {
             .map(|ids| ids.workspace_pane()),
         init.adopted_from.as_ref(),
     );
+    let herdr_core_terminal = crate::backend::select::ready_herdr_core_identity(
+        init.herdr_core_terminal.as_deref(),
+        init.adopted_from.as_ref(),
+    );
     let mut cli_pid_marker = None;
     let child_pid = backend.child_pid().await?;
     adapter.lock().await.on_spawned(child_pid);
@@ -178,7 +182,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
     let latest_screen = Arc::new(RwLock::new(String::new()));
     let latest_raw_screen = Arc::new(RwLock::new(String::new()));
     let display_mode = Arc::new(RwLock::new(DisplayMode::Hidden));
-    let analyzer_runtime = Arc::new(RwLock::new(AnalyzerRuntime::default()));
+    let prompt_runtime = Arc::new(RwLock::new(PromptRuntime::default()));
     let usage_limit_tracker = Arc::new(Mutex::new(UsageLimitTracker::default()));
     let current_turn_id = Arc::new(RwLock::new(String::new()));
     let (updates, _) = broadcast::channel::<String>(256);
@@ -189,7 +193,8 @@ pub async fn run(init: InitConfig) -> Result<()> {
             zellij_session: session_name.clone(),
             backend_kind: init.backend_kind,
             herdr_workspace_id,
-            herdr_pane_id,
+            herdr_pane_id: herdr_pane_id.clone(),
+            herdr_core_terminal: herdr_core_terminal.clone(),
         },
     )
     .await?;
@@ -207,7 +212,6 @@ pub async fn run(init: InitConfig) -> Result<()> {
     let last_uploaded_hash = Arc::new(Mutex::new(None::<String>));
     let last_broadcast_hash: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sample_last_broadcast_hash = last_broadcast_hash.clone();
-    let sample_analyzer_runtime = analyzer_runtime.clone();
     // Channel for trigger events (TurnStarted, PaneUpdate, …) to the screenshot coordinator.
     let (trigger_tx, trigger_rx) = mpsc::channel::<Trigger>(16);
     let screen_capture_task = tokio::spawn(async move {
@@ -229,12 +233,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 let mode = *sample_display_mode.read().await;
                 let rendered = render_screen_for_display_mode(&screen, mode);
                 let now_ms = now_ms();
-                let analyzing = sample_analyzer_runtime.read().await.is_analyzing;
-                let base_status = if analyzing {
-                    ScreenStatus::Analyzing
-                } else {
-                    ScreenStatus::Working
-                };
+                let base_status = ScreenStatus::Working;
                 let (status, usage_limit) =
                     sample_usage_limit_tracker
                         .lock()
@@ -295,12 +294,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
                     let rendered = sample_screen.read().await.clone();
                     let raw = sample_raw_screen.read().await.clone();
                     let now_ms = now_ms();
-                    let analyzing = sample_analyzer_runtime.read().await.is_analyzing;
-                    let base_status = if analyzing {
-                        ScreenStatus::Analyzing
-                    } else {
-                        ScreenStatus::Idle
-                    };
+                    let base_status = ScreenStatus::Idle;
                     let (status, usage_limit) =
                         sample_usage_limit_tracker
                             .lock()
@@ -351,7 +345,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
 
     if init.cli_id == "grok" {
         let grok_raw_screen = latest_raw_screen.clone();
-        let grok_runtime_state = analyzer_runtime.clone();
+        let grok_runtime_state = prompt_runtime.clone();
         let grok_stdout = stdout.clone();
         worker_joins.spawn(async move {
             loop {
@@ -362,137 +356,41 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 }
                 let options =
                     crate::worker_runtime::grok_prompts::detect_grok_plan_approval(&snapshot);
-                let mut runtime = grok_runtime_state.write().await;
-                match options {
-                    Some(options) if !runtime.prompt_active => {
-                        runtime.prompt_active = true;
-                        let _ = send_message(
-                            &grok_stdout,
-                            &WorkerToDaemon::TuiPrompt {
-                                description: "Grok plan approval".to_string(),
-                                options,
-                                multi_select: false,
-                            },
-                        )
-                        .await;
+                let (show, hide) = {
+                    let mut runtime = grok_runtime_state.write().await;
+                    match options {
+                        Some(options) => (
+                            runtime
+                                .activate(crate::worker_runtime::PromptSource::GrokPlan)
+                                .then_some(options),
+                            false,
+                        ),
+                        None => (
+                            None,
+                            runtime.clear_if(crate::worker_runtime::PromptSource::GrokPlan),
+                        ),
                     }
-                    None if runtime.prompt_active => {
-                        runtime.prompt_active = false;
-                        let _ = send_message(
-                            &grok_stdout,
-                            &WorkerToDaemon::TuiPromptResolved {
-                                selected_text: None,
-                            },
-                        )
-                        .await;
-                    }
-                    _ => {}
-                }
-            }
-        });
-    }
-
-    if screen_analyzer_enabled(&init.screen_analyzer) {
-        let analyzer_cfg = init.screen_analyzer.clone();
-        let analyzer_raw_screen = latest_raw_screen.clone();
-        let analyzer_runtime_state = analyzer_runtime.clone();
-        let analyzer_stdout = stdout.clone();
-        let analyzer_cli_id = init.cli_id.clone();
-        let analyzer_task = tokio::spawn(async move {
-            let client = Client::new();
-            loop {
-                tokio::time::sleep(Duration::from_millis(analyzer_cfg.interval_ms)).await;
-                let snapshot = analyzer_raw_screen.read().await.clone();
-                if snapshot.is_empty() {
-                    continue;
-                }
-                let truncated = if snapshot.len() > analyzer_cfg.snapshot_max_chars {
-                    snapshot[snapshot.len() - analyzer_cfg.snapshot_max_chars..].to_string()
-                } else {
-                    snapshot
                 };
-                let now = now_ms();
-                {
-                    let mut runtime = analyzer_runtime_state.write().await;
-                    if truncated == runtime.last_snapshot {
-                        runtime.stable_count = runtime.stable_count.saturating_add(1);
-                    } else {
-                        runtime.stable_count = 1;
-                        runtime.last_snapshot = truncated.clone();
-                        if runtime.waiting_for_content_change {
-                            runtime.waiting_for_content_change = false;
-                        }
-                    }
-                    if runtime.stable_count < analyzer_cfg.stable_count {
-                        continue;
-                    }
-                    if runtime.waiting_for_content_change
-                        && truncated == runtime.last_analyzed_snapshot
-                    {
-                        continue;
-                    }
-                    if runtime.cooldown_until_ms > now {
-                        continue;
-                    }
-                    runtime.is_analyzing = true;
-                    runtime.last_analyzed_snapshot = truncated.clone();
-                }
-
-                if analyzer_cli_id == "grok"
-                    && crate::worker_runtime::grok_prompts::detect_grok_plan_approval(&truncated)
-                        .is_some()
-                {
-                    let mut runtime = analyzer_runtime_state.write().await;
-                    runtime.is_analyzing = false;
-                    continue;
-                }
-
-                let result = call_screen_analyzer(&client, &analyzer_cfg, &truncated).await;
-
-                let mut runtime = analyzer_runtime_state.write().await;
-                runtime.is_analyzing = false;
-                match result {
-                    Ok(analysis) => {
-                        apply_screen_analyzer_result(
-                            &mut runtime,
-                            &analysis.check_again_when,
-                            now_ms(),
-                        );
-                        if analysis.needs_interaction && !analysis.options.is_empty() {
-                            if !runtime.prompt_active {
-                                runtime.prompt_active = true;
-                                let _ = send_message(
-                                    &analyzer_stdout,
-                                    &WorkerToDaemon::TuiPrompt {
-                                        description: analysis.description.clone().unwrap_or_else(
-                                            || "CLI needs your selection".to_string(),
-                                        ),
-                                        options: analysis.options.clone(),
-                                        multi_select: analysis.multi_select,
-                                    },
-                                )
-                                .await;
-                            }
-                        } else if runtime.prompt_active {
-                            runtime.prompt_active = false;
-                            let _ = send_message(
-                                &analyzer_stdout,
-                                &WorkerToDaemon::TuiPromptResolved {
-                                    selected_text: None,
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                    Err(_) => {
-                        runtime.waiting_for_content_change = true;
-                        runtime.cooldown_until_ms = 0;
-                    }
+                if let Some(options) = show {
+                    let _ = send_message(
+                        &grok_stdout,
+                        &WorkerToDaemon::TuiPrompt {
+                            description: "Grok plan approval".to_string(),
+                            options,
+                            multi_select: false,
+                        },
+                    )
+                    .await;
+                } else if hide {
+                    let _ = send_message(
+                        &grok_stdout,
+                        &WorkerToDaemon::TuiPromptResolved {
+                            selected_text: None,
+                        },
+                    )
+                    .await;
                 }
             }
-        });
-        worker_joins.spawn(async move {
-            let _ = analyzer_task.await;
         });
     }
 
@@ -504,7 +402,6 @@ pub async fn run(init: InitConfig) -> Result<()> {
         let coord_app_id = init.lark_app_id.clone();
         let coord_app_secret = init.lark_app_secret.clone();
         let coord_display_mode = display_mode.clone();
-        let coord_analyzer_runtime = analyzer_runtime.clone();
         let coord_usage_limit_tracker = usage_limit_tracker.clone();
         let coord_last_uploaded_hash = last_uploaded_hash.clone();
         let coord_latest_raw_screen = latest_raw_screen.clone();
@@ -517,7 +414,6 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 coord_app_id,
                 coord_app_secret,
                 coord_display_mode,
-                coord_analyzer_runtime,
                 coord_usage_limit_tracker,
                 coord_last_uploaded_hash,
                 coord_latest_raw_screen,
@@ -552,41 +448,18 @@ pub async fn run(init: InitConfig) -> Result<()> {
             }
         });
     }
-    // Herdr agent state polling: emit MuxAgentState for side effects only
-    // (blocked → attention). v1 uses a bounded `agent get` poll.
-    if init.backend_kind == beam_core::BackendKind::Herdr
-        && let Some(handle) = herdr_handle.as_ref()
-        && let Some(pane_id) = handle.herdr_ids().map(|ids| ids.pane_id)
-    {
-        let agent_stdout = stdout.clone();
-        let agent_pane_id = pane_id.clone();
-        worker_joins.spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let state = crate::backend::herdr::cli::agent_get(&agent_pane_id)
-                    .await
-                    .ok()
-                    .and_then(|payload| crate::backend::herdr::cli::parse_agent_state(&payload));
-                let Some(state) = state else {
-                    continue;
-                };
-                if send_message(
-                    &agent_stdout,
-                    &WorkerToDaemon::MuxAgentState {
-                        state,
-                        agent_name: None,
-                        pane_id: agent_pane_id.clone(),
-                        message: None,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    break;
-                }
-            }
-        });
-    }
+    crate::backend::select::spawn_mux_agent_state_poller(
+        &mut worker_joins,
+        &stdout,
+        init.backend_kind,
+        crate::backend::select::MuxPollerContext {
+            backend: backend.clone(),
+            latest_raw_screen: latest_raw_screen.clone(),
+            prompt_runtime: prompt_runtime.clone(),
+            herdr_pane_id: herdr_pane_id.clone(),
+            herdr_core_terminal: herdr_core_terminal.clone(),
+        },
+    );
     if !init.prompt.is_empty() && !crate::adapters::passes_initial_prompt_via_args(&init.cli_id) {
         usage_limit_tracker.lock().await.begin_turn(
             "",
@@ -795,7 +668,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
         match msg {
             DaemonToWorker::Message { content, turn_id } => {
                 info!(session = %init.session_id, %turn_id, "Message received, sending TurnStarted to coordinator");
-                handle_tui_prompt_override(&stdout, &analyzer_runtime).await;
+                handle_tui_prompt_override(&stdout, &prompt_runtime).await;
                 let snapshot = latest_raw_screen.read().await.clone();
                 usage_limit_tracker.lock().await.begin_turn(
                     &snapshot,
@@ -841,7 +714,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
             }
             DaemonToWorker::RawInput { content, turn_id } => {
                 info!(session = %init.session_id, %turn_id, "RawInput received, sending TurnStarted to coordinator");
-                handle_tui_prompt_override(&stdout, &analyzer_runtime).await;
+                handle_tui_prompt_override(&stdout, &prompt_runtime).await;
                 let snapshot = latest_raw_screen.read().await.clone();
                 usage_limit_tracker.lock().await.begin_turn(
                     &snapshot,
@@ -876,12 +749,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 let mode = *display_mode.read().await;
                 let rendered = render_screen_for_display_mode(&screen, mode);
                 let now_ms = now_ms();
-                let analyzing = analyzer_runtime.read().await.is_analyzing;
-                let base_status = if analyzing {
-                    ScreenStatus::Analyzing
-                } else {
-                    ScreenStatus::Working
-                };
+                let base_status = ScreenStatus::Working;
                 let (status, usage_limit) =
                     usage_limit_tracker
                         .lock()
@@ -910,12 +778,7 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 let raw = latest_raw_screen.read().await.clone();
                 let rendered = render_screen_for_display_mode(&raw, mode);
                 let now_ms = now_ms();
-                let analyzing = analyzer_runtime.read().await.is_analyzing;
-                let base_status = if analyzing {
-                    ScreenStatus::Analyzing
-                } else {
-                    ScreenStatus::Working
-                };
+                let base_status = ScreenStatus::Working;
                 let (status, usage_limit) =
                     usage_limit_tracker
                         .lock()
@@ -949,10 +812,10 @@ pub async fn run(init: InitConfig) -> Result<()> {
                 backend.send_special_keys(&keys).await?;
             }
             DaemonToWorker::TuiKeys { keys, is_final } => {
-                handle_tui_keys(&backend, &analyzer_runtime, &keys, is_final).await?;
+                handle_tui_keys(&backend, &prompt_runtime, &keys, is_final).await?;
             }
             DaemonToWorker::TuiTextInput { keys, text } => {
-                handle_tui_text_input(&backend, &adapter, &analyzer_runtime, &keys, &text).await?;
+                handle_tui_text_input(&backend, &adapter, &prompt_runtime, &keys, &text).await?;
             }
             DaemonToWorker::SetTranscriptSource { cli_session_id } => {
                 let applied = adapter.lock().await.set_transcript_source(&cli_session_id);

@@ -41,6 +41,7 @@ pub(crate) enum LarkEventOutcome {
     ShowCard { reply: String },
     AdoptZellij { target: String },
     AdoptHerdr { target: String },
+    AdoptHerdrCore { target: String },
     AdoptList,
     PassthroughInput { text: String },
     ReplyOnly { reply: String },

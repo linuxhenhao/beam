@@ -59,6 +59,18 @@ async fn type_and_submit(
     history_boundary: &HistoryBoundary,
     content: &str,
 ) -> Result<(bool, Option<String>)> {
+    if let Some(res) = backend.send_message_atomic(content).await {
+        res?;
+        let mut confirmed_session_id = None;
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if let Some(id) = codex_history_match(history_path, history_boundary, content)? {
+                confirmed_session_id = Some(id);
+                break;
+            }
+        }
+        return Ok((true, confirmed_session_id));
+    }
     backend.paste_text(content).await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let typed_screen = backend.capture_viewport().await.unwrap_or_default();

@@ -488,7 +488,7 @@ pub(crate) async fn cmd_setup(paths: &BeamPaths) -> Result<()> {
     if let Err(err) = hook_setup::install_hooks() {
         eprintln!("hook install skipped: {}", err);
     } else {
-        println!("Installed hook config for Claude/OpenCode.");
+        println!("Installed hook config for Claude/OpenCode/Antigravity.");
     }
 
     println!("提示：先运行 `beam start`，再用 `beam autostart enable` 注册自启。");

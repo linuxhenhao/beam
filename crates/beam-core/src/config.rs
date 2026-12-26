@@ -1,7 +1,4 @@
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 use crate::backend_kind::BackendKind;
 
@@ -136,8 +133,6 @@ pub struct Config {
     pub herdr: HerdrConfig,
     #[serde(default)]
     pub lark: LarkConfig,
-    #[serde(default, rename = "screenAnalyzer")]
-    pub screen_analyzer: ScreenAnalyzerConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -253,56 +248,6 @@ pub struct LarkConfig {
     pub verification_token: Option<String>,
     #[serde(default)]
     pub encrypt_key: Option<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ScreenAnalyzerConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub base_url: String,
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default = "default_screen_analyzer_interval_ms")]
-    pub interval_ms: u64,
-    #[serde(default = "default_screen_analyzer_stable_count")]
-    pub stable_count: u32,
-    #[serde(default = "default_screen_analyzer_snapshot_max_chars")]
-    pub snapshot_max_chars: usize,
-    #[serde(default)]
-    pub extra_headers: HashMap<String, String>,
-    #[serde(default)]
-    pub extra_body: Map<String, Value>,
-}
-
-fn default_screen_analyzer_interval_ms() -> u64 {
-    2_000
-}
-
-fn default_screen_analyzer_stable_count() -> u32 {
-    6
-}
-
-fn default_screen_analyzer_snapshot_max_chars() -> usize {
-    8_000
-}
-
-impl Default for ScreenAnalyzerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            base_url: String::new(),
-            api_key: String::new(),
-            model: String::new(),
-            interval_ms: default_screen_analyzer_interval_ms(),
-            stable_count: default_screen_analyzer_stable_count(),
-            snapshot_max_chars: default_screen_analyzer_snapshot_max_chars(),
-            extra_headers: HashMap::new(),
-            extra_body: Map::new(),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -65,6 +65,7 @@ fn decide_lark_event_outcome_blocks_re_adopt_when_session_already_adopted() {
         zellij_pane_id: None,
         herdr_workspace_id: None,
         herdr_pane_id: None,
+        herdr_core_terminal: None,
         original_cli_pid: 12345,
         session_id: None,
         cli_id: Some("coco".to_string()),

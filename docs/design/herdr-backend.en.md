@@ -7,6 +7,7 @@ Chinese: [herdr-backend.md](herdr-backend.md)
 - Status: Draft
 - Product decisions: 2026-08-29, open questions 1–6 confirmed and folded into the body (see the Open Questions section)
 - Scope: Add Herdr as a first-class `SessionBackend` alongside Zellij; do not replace the default path in v1
+- Update (2026-12): the LLM-based ScreenAnalyzer has been removed. TUI permission/option cards now come only from deterministic paths: CLI hooks, the grok plan-approval detector, and the `blocked` state from herdr / herdr-core plus `worker_runtime/blocked_prompts.rs` screen parsing. `ScreenStatus::Analyzing` is kept only for compatibility and is no longer emitted; historical analyzer decisions below defer to this update.
 
 ## Overview
 
@@ -46,7 +47,7 @@ Implementation anchors:
 - **Managed spawn:** `run_loop.rs` does `ZellijBackend::new(session_name)`; `launch.rs` wraps the CLI as `/usr/bin/env …` or, on Linux, `systemd-run --user --scope --slice=…`. Zellij runs that command from a temporary KDL layout (`ZellijBackend::write_runtime_files`).
 - **Ready IPC:** the worker sends `WorkerToDaemon::Ready { zellij_session }`. The daemon (`worker_lifecycle.rs`) logs it and sets `terminal_url` / `ScreenStatus::Starting`; it does **not** persist the zellij session name onto `Session`. Later code reconstructs `beam-{session_id[..8]}` or `adopted_from.zellij_session` (`session_zellij_target`, `zellij_session_for_beam`).
 - **Screen:** `capture_viewport()` = `zellij action dump-screen --ansi --pane-id` (no `--full`). `subscribe()` runs `zellij subscribe --pane-id --ansi --format json`, turns `pane_update` viewports into clear+home ANSI chunks, and fires `Trigger::PaneUpdate` on the screenshot coordinator. This is snapshot-ish, not a tmux `pipe-pane` raw byte stream.
-- **Status machine:** `ScreenStatus = Starting | Working | Idle | Analyzing | Limited`. `Analyzing` comes from Beam's own screen analyzer (`worker_runtime/analyzer.rs`) for TUI permission/option cards. `AgentAttention` (`authz|decision|blocked|help`) is mostly written by `beam send --attention`, not pushed by the multiplexer.
+- **Status machine:** `ScreenStatus = Starting | Working | Idle | Analyzing | Limited`. `Analyzing` is kept only for compatibility and is no longer emitted; TUI permission/option cards are driven by deterministic paths (CLI hooks, the grok plan-approval detector, and `blocked` state plus `worker_runtime/blocked_prompts.rs` screen parsing). `AgentAttention` (`authz|decision|blocked|help`) is mostly written by `beam send --attention`, not pushed by the multiplexer.
 - **Web terminal:** the daemon starts local `zellij web` (`zellij_web.rs`, port `web.proxy_base_port + 1`) and fronts it with Beam's terminal proxy (ticket/cookie bridge, read-only anchor, 160×50 resize). The worker does **not** host an xterm.js server.
 - **`/adopt`:** `zellij_adopt.rs` joins `list-sessions` + `dump-layout` + `list-panes --json` + `ps`. Zellij `list-panes` has no pid/cwd/command. `AdoptedFrom` still carries unused `tmux_target` (`lark_replies.rs` still falls back to it).
 - **Lifecycle:** `kill()` only stops subscribe and removes the temp config; it does **not** delete the zellij session. `destroy_session()` runs `zellij delete-session -f` for managed sessions and is a no-op for observe/adopt. The worker handles both `Close` and `Restart` with `destroy_session()`. Daemon `session_actions.rs` has **three** hard-coded `zellij delete-session -f` sites: close when `ensure_worker` fails (~L85), close after waiting for the worker (~L118), and restart (~L159). Unexpected worker exit / `CliExit` (`apply_reported_cli_exit` only clears `worker_pid`) keeps `SessionStatus::Active`; the next message `ensure_worker` reattaches.
@@ -59,7 +60,7 @@ Local verification: `command -v herdr` failed. The design must include a capabil
 
 | Cost Beam pays today | What Herdr offers |
 | --- | --- |
-| Homegrown analyzer + polling dump-screen to guess "waiting for the user?" | Native agent state; `blocked` can become Feishu attention directly |
+| Polling dump-screen ourselves to spot confirmation/option dialogs | Native agent state; `blocked` can become Feishu attention and a deterministic `TuiPrompt` directly |
 | `/adopt` parses KDL dump-layout and matches a process tree on (cliId, cwd) | `herdr agent list` + `pane.process_info` (shell pid, foreground pids, argv, cwd) |
 | One zellij server per topic (`beam-{sid8}`); humans attach one-by-one | One Herdr server; workspace sidebar rolls up the whole herd |
 | `dump-screen` / subscribe snapshots | `terminal session observe` pushes base64 ANSI; `pane read --format ansi` pulls the visible screen |
@@ -77,7 +78,7 @@ Herdr does **not** wrap or replace CLIs; it owns their terminals. That is compat
 3. Adopt session: discover candidates via `agent list` + `process_info`, observe/drive non-invasively; `/close` does not tear down the user's workspace/pane. Discovery includes panes without Herdr agent detection whose argv matches `CLI_SPECS` (Q5 confirmed).
 4. Input keeps going through `SessionBackend::{send_text,send_keys,paste_text,raw_input}` → `pane send-text` / `pane send-keys`. **Do not** use `agent.prompt` as the v1 primary path.
 5. Screen: `observe` frames drive `Trigger::PaneUpdate`; `capture_viewport` is a full visible screen (`pane read --source visible --format ansi`, or a verified full-frame cache). The PNG screenshot renderer keeps the current SGR path. Herdr sessions must be able to Post/Patch screenshot cards **without** `terminal_url` (card-ready decoupled from `terminal_url`).
-6. Map Herdr `blocked` onto `AgentAttention { kind: "blocked" }` (default reason; see mapping). **v1 must not write `ScreenStatus` from Herdr.** The analyzer / transcript `PromptReady` / usage-limit classifier remain ScreenStatus authority (Q4 confirmed: the analyzer stays on).
+6. Map Herdr `blocked` onto `AgentAttention { kind: "blocked" }` (default reason; see mapping). **v1 must not write `ScreenStatus` from Herdr.** The transcript `PromptReady` / usage-limit classifier remain ScreenStatus authority; the analyzer from the original Q4 was removed in 2026-12, and `blocked` UI is handled by deterministic `blocked_prompts.rs` parsing.
 7. Capability probe: binary, version ≥ 0.8.2, socket; **`herdr api schema` is mandatory on any Herdr path**. Probe failure makes Herdr unselectable for that bot/session; Zellij is unaffected.
 8. Neutral mux identity in IPC/session (`backend_kind` + Herdr workspace/pane/session ids), with Zellij fields kept for compatibility. `AdoptedFrom.backend_kind` selects the adopt worker's mux; it does not follow the daemon default.
 9. `kill()` vs `destroy_session()` vs daemon restart, and a **dead-CLI next `ensure_worker` that still delivers the user message into a new process**, written as an explicit state machine.
@@ -89,7 +90,7 @@ Herdr does **not** wrap or replace CLIs; it owns their terminals. That is compat
 - Reusing the zellij-web proxy as Herdr's browser UI. Herdr has no HTTP terminal.
 - Vendoring / forking Herdr, or wrapping CLIs inside Herdr in a way that breaks transcripts / `beam send`.
 - Replacing the adapter `write_input` confirm loop with `agent.prompt` in v1.
-- Making Herdr agent state the authority for `ScreenStatus`, or overwriting Beam Working/Idle/Analyzing from Herdr `working`/`done`/`idle` (Q4 confirmed: the analyzer is not turned off).
+- Making Herdr agent state the authority for `ScreenStatus`, or overwriting Beam Working/Idle from Herdr `working`/`done`/`idle` (`Analyzing` stopped being emitted after the analyzer removal in 2026-12).
 - Implementing a full Herdr TUI or SSH remote client inside Beam.
 - One named Herdr session per Feishu topic (that hides agents from the default sidebar). `Session.herdr_session` is reserved for an escape hatch; v1 still defaults to the shared default session.
 - Changing the adapter registry or transcript formats.
@@ -432,19 +433,19 @@ Herdr states (official docs):
 
 **Headless trap (must be handled, not papered over):** a tab is marked seen when it is focused, or via `pane focus` / `agent focus`. **Reading through the CLI does not mark it seen.** A Beam worker is headless, so an agent that finished in the background will sit on `done` and almost never become `idle`, unless a human Herdr TUI is looking, or we focus it (that steals human focus — forbidden in v1).
 
-So v1 **must not** use Herdr as the `ScreenStatus` authority, and **must not** treat `agent.wait`'s default `idle|done|blocked` as "this turn is finished". Final-output authority remains transcript `poll()`. Today Idle comes from transcript `PromptReady`, Working/Analyzing from the capture loop + analyzer (`run_loop.rs`). Writing Idle from Herdr `done`/`idle` will flicker before the transcript turn finishes and fight `Analyzing`.
+So v1 **must not** use Herdr as the `ScreenStatus` authority, and **must not** treat `agent.wait`'s default `idle|done|blocked` as "this turn is finished". Final-output authority remains transcript `poll()`. Today Idle comes from transcript `PromptReady` and Working from the capture loop; `Analyzing` stopped being emitted after the analyzer removal in 2026-12. Writing Idle from Herdr `done`/`idle` will flicker before the transcript turn finishes.
 
 v1 `map_herdr_agent_state` returns **side effects only**, not `ScreenStatus`:
 
 | Herdr | Write `ScreenStatus`? | Side effect |
 | --- | --- | --- |
 | `working` | **No** | None (do not auto-clear attention; today it clears on inbound user messages) |
-| `blocked` | **No** | `AgentAttention { kind: "blocked", reason }`. reason = Herdr message (trimmed), or **`"herdr agent blocked"`** if empty; then `normalize_attention_reason` to 500 chars. `set_session_attention` rejects empty reason, so a default is required. Optionally nudge a screenshot. If the analyzer finds options, still emit `TuiPrompt` |
+| `blocked` | **No** | `AgentAttention { kind: "blocked", reason }`. reason = Herdr message (trimmed), or **`"herdr agent blocked"`** if empty; then `normalize_attention_reason` to 500 chars. `set_session_attention` rejects empty reason, so a default is required. Also parse the current screen deterministically via `worker_runtime/blocked_prompts.rs` and emit a `TuiPrompt` (falling back to generic Allow/Deny options when parsing fails) |
 | `done` | **No** | None. Do not treat as Feishu Idle |
-| `idle` | **No** | None. **Herdr idle-fallbacks unrecognized prompts on known agents** (`default_known_agent_idle_fallback`). `idle` ≠ "not waiting for the user". The analyzer must still catch those UIs |
+| `idle` | **No** | None. **Herdr idle-fallbacks unrecognized prompts on known agents** (`default_known_agent_idle_fallback`). `idle` ≠ "not waiting for the user"; unrecognized prompts no longer have an LLM analyzer fallback and rely on CLI hooks or `blocked` detection |
 | `unknown` | **No** | None |
 
-**Product-confirmed (Q4): Beam's own analyzer stays on; Herdr state remains side-effect-only and is never a `ScreenStatus` source. TUI option cards and idle-fallback prompts are still caught by the analyzer.**
+**Update (2026-12): the LLM-based analyzer has been removed; Herdr state remains side-effect-only and is never a `ScreenStatus` source. `blocked` UI is parsed deterministically by `blocked_prompts.rs`.**
 
 `Limited` still comes only from Beam's usage-limit classifier.
 
@@ -842,7 +843,7 @@ All open questions 1–6 were confirmed by the product owner on 2026-08-29 and a
 1. **Default backend for new installs → keep Zellij (agree).** Existing deploys stay put; new installs do not silently default to herdr. `beam setup` asks only after a successful herdr probe and writes herdr only when the user explicitly chooses it (see Capability probe and setup, Rollout, PR5).
 2. **Shared server + one workspace per session vs named sessions → shared server.** v1 defaults to a shared Herdr server with one workspace per Beam session; `Session.herdr_session` / `HerdrConfig.session` remain a reserved escape hatch, not a v1 default (see Topology, Alternatives C, Key Decisions 3).
 3. **Web terminal in v1 → defer (agree).** No xterm.js in v1; PR6 is a separate design/PR outside v1 success criteria (see Web terminal, PR6).
-4. **Turn the analyzer off entirely? → no, keep using Beam's analyzer.** Herdr agent state drives side effects only and never writes `ScreenStatus`; TUI options and idle-fallback prompts are still caught by the analyzer (see Agent state → ScreenStatus / AgentAttention, Non-Goals, PR4).
+4. **Turn the analyzer off entirely? → (2026-12 update) the LLM-based analyzer has been removed.** Herdr agent state drives side effects only and never writes `ScreenStatus`; TUI options now come from CLI hooks, the grok plan-approval detector, and `blocked_prompts.rs` parsing in the `blocked` state (see Agent state → ScreenStatus / AgentAttention, Non-Goals, PR4).
 5. **Should adopt include panes with no Herdr agent detection but argv matching `CLI_SPECS`? → yes, include them.** Panes whose argv matches `CLI_SPECS` are candidates even without Herdr agent detection (see /adopt discovery, Key Decisions 15).
 6. **Should cards without a web terminal show "attach with herdr" help? → yes, show it.** Cards display herdr-attach help copy when there is no web terminal (copy and i18n land in PR5); the v1 minimum remains not emitting buttons that hit zellij web (see Card-ready, PR5).
 
@@ -904,7 +905,7 @@ Stderr server errors exit 1; usage errors exit 2. Unknown subcommands exit 2. Th
 6. **Run the real launch spec (env / systemd-run + `cli_bin`) inside the pane, not `agent.start --kind`.** User `cli_bin` / `cli_args` / cgroup slice must be honored.
 7. **`kill()` detaches (stops observe); `destroy_session()` tears down the managed terminal only on `/close` (and mux-tearing `/restart`).** Adopt never closes the user's workspace. Whether `workspace close` kills processes is a **PR2 implementation gate** (force flag; else `pane close`/signal). Do not claim parity with `zellij delete-session -f` until locked.
 8. **Persist Herdr workspace/pane/session ids on `Session`.** Zellij could derive the name from `sid8`, so Ready used to be log-only; Herdr public ids cannot be derived. The Ready field name stays `zellij_session` (Herdr fills the label); there is no `mux_session`.
-9. **Herdr agent state produces side effects only (`blocked` → `AgentAttention`); v1 does not write `ScreenStatus` (Q4 confirmed: the analyzer stays on).** Dedicated `MuxAgentState` IPC. idle-fallback ≠ not waiting. Default reason `"herdr agent blocked"`. Transcript / analyzer remain turn and TUI authority.
+9. **Herdr agent state produces side effects only (`blocked` → `AgentAttention`); v1 does not write `ScreenStatus` (2026-12 update: the LLM analyzer was removed).** Dedicated `MuxAgentState` IPC. idle-fallback ≠ not waiting. Default reason `"herdr agent blocked"`. Transcript remains the turn authority; `blocked` TUI prompts are parsed deterministically by `blocked_prompts.rs`.
 10. **v1 screen path: observe for change signals, `pane read --format ansi` for the authoritative viewport.** Do not assume observe frames are full screens until the frame contract is pinned.
 11. **No Herdr web terminal in v1 (Q3 confirmed: deferred), and card-ready must be decoupled from `terminal_url`.** There is no zellij-web equivalent. Screenshot cards use `session_card_ready` (Herdr ids). The same PR stops writing Herdr `terminal_url`, hides zellij terminal buttons, and makes the proxy ignore herdr sessions. Herdr cards without a web terminal show `herdr attach` help copy (Q6 confirmed = show). **The v1 daemon still requires zellij web to start** unless PR5 `web.zellij_web = false`.
 12. **Depend on an installed `herdr` ≥ 0.8.2; schema probe is mandatory on Herdr paths.** Do not vendor. PR1 commits JSON fixtures + a fake shim. Setup that chooses herdr must fail cleanly and print install instructions.
@@ -980,7 +981,7 @@ Each PR should be independently reviewable and mergeable, and should keep the Ze
   - `worker_lifecycle.rs` + `final_output/attention.rs`; default reason `"herdr agent blocked"`
   - `map_herdr_agent_state` unit tests: side effects only; idle-fallback does not write ScreenStatus
 - **Depends on:** PR2
-- **Description:** Can land in parallel with PR3. Do not remove the analyzer (Q4 confirmed: keep it on). Do not use `agent.wait` as turn completion. Do not `pane focus`. Do not piggy-back mux state on `ScreenUpdate`.
+- **Description:** Can land in parallel with PR3. As of 2026-12 the analyzer is removed and `blocked` directly triggers deterministic `blocked_prompts.rs` parsing plus a `TuiPrompt`. Do not use `agent.wait` as turn completion. Do not `pane focus`. Do not piggy-back mux state on `ScreenUpdate`.
 
 ### PR5 — Setup, bot-override UX, optional zellij-web skip
 

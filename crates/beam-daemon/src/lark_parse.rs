@@ -15,6 +15,7 @@ pub(crate) enum LarkTextAction {
     Card,
     AdoptZellij(String),
     AdoptHerdr(String),
+    AdoptHerdrCore(String),
     AdoptList,
     PassthroughInput(String),
     ReuseSessionInput,
@@ -145,6 +146,15 @@ pub(crate) fn classify_lark_text_action(text: &str, has_existing_session: bool) 
             .and_then(|_| rest.get("herdr:".len()..))
         {
             return LarkTextAction::AdoptHerdr(pane_id.trim().to_string());
+        }
+        for prefix in ["hc:", "herdr-core:", "herdr_core:"] {
+            if let Some(target) = rest
+                .get(..prefix.len())
+                .filter(|p| p.eq_ignore_ascii_case(prefix))
+                .and_then(|_| rest.get(prefix.len()..))
+            {
+                return LarkTextAction::AdoptHerdrCore(target.trim().to_string());
+            }
         }
         return LarkTextAction::AdoptZellij(rest.to_string());
     }

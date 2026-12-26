@@ -18,7 +18,7 @@ pub(crate) fn term_action_keys(key: TermActionKey) -> Vec<String> {
 
 pub(crate) async fn handle_tui_keys(
     backend: &Arc<dyn SessionBackend>,
-    analyzer_runtime: &Arc<RwLock<AnalyzerRuntime>>,
+    prompt_runtime: &Arc<RwLock<PromptRuntime>>,
     keys: &[String],
     is_final: bool,
 ) -> Result<()> {
@@ -30,7 +30,7 @@ pub(crate) async fn handle_tui_keys(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     if is_final {
-        analyzer_runtime.write().await.prompt_active = false;
+        prompt_runtime.write().await.clear_any();
     }
     Ok(())
 }
@@ -38,7 +38,7 @@ pub(crate) async fn handle_tui_keys(
 pub(crate) async fn handle_tui_text_input(
     backend: &Arc<dyn SessionBackend>,
     adapter: &Arc<Mutex<CliAdapter>>,
-    analyzer_runtime: &Arc<RwLock<AnalyzerRuntime>>,
+    prompt_runtime: &Arc<RwLock<PromptRuntime>>,
     keys: &[String],
     text: &str,
 ) -> Result<()> {
@@ -53,7 +53,7 @@ pub(crate) async fn handle_tui_text_input(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    analyzer_runtime.write().await.prompt_active = false;
+    prompt_runtime.write().await.clear_any();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let _ = adapter
         .lock()
@@ -65,17 +65,9 @@ pub(crate) async fn handle_tui_text_input(
 
 pub(crate) async fn handle_tui_prompt_override(
     stdout: &Arc<Mutex<tokio::io::Stdout>>,
-    analyzer_runtime: &Arc<RwLock<AnalyzerRuntime>>,
+    prompt_runtime: &Arc<RwLock<PromptRuntime>>,
 ) {
-    let was_active = {
-        let mut runtime = analyzer_runtime.write().await;
-        if runtime.prompt_active {
-            runtime.prompt_active = false;
-            true
-        } else {
-            false
-        }
-    };
+    let was_active = prompt_runtime.write().await.clear_any();
     if was_active {
         let _ = send_message(
             stdout,

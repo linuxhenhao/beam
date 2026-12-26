@@ -69,6 +69,8 @@ pub struct AdoptedFrom {
     pub herdr_workspace_id: Option<String>,
     #[serde(default)]
     pub herdr_pane_id: Option<String>,
+    #[serde(default)]
+    pub herdr_core_terminal: Option<String>,
     pub original_cli_pid: i32,
     #[serde(default)]
     pub session_id: Option<String>,
@@ -188,6 +190,9 @@ pub struct Session {
     pub herdr_workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub herdr_pane_id: Option<String>,
+    /// Herdr Core (`hc`) terminal address (e.g. `t7` or `vps/t3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_core_terminal: Option<String>,
     #[serde(default)]
     pub initial_prompt: Option<String>,
     /// Feishu thread_id (omt_*), stable topic identifier.

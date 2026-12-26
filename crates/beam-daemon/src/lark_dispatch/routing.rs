@@ -76,6 +76,15 @@ pub(crate) fn decide_lark_event_outcome(
                 LarkEventOutcome::AdoptHerdr { target }
             }
         }
+        LarkTextAction::AdoptHerdrCore(target) => {
+            if let Some(session) = existing.filter(|session| session.adopted_from.is_some()) {
+                LarkEventOutcome::ReplyOnly {
+                    reply: build_adopt_already_attached_reply(session),
+                }
+            } else {
+                LarkEventOutcome::AdoptHerdrCore { target }
+            }
+        }
         LarkTextAction::AdoptList => {
             if let Some(session) = existing.filter(|session| session.adopted_from.is_some()) {
                 LarkEventOutcome::ReplyOnly {

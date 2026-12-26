@@ -363,6 +363,7 @@ pub(crate) fn make_session(session_id: &str) -> Session {
         herdr_session: None,
         herdr_workspace_id: None,
         herdr_pane_id: None,
+        herdr_core_terminal: None,
         title: format!("session {}", session_id),
         chat_id: "chat-1".to_string(),
         root_message_id: "root-1".to_string(),

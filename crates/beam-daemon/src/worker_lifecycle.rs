@@ -166,19 +166,21 @@ pub(crate) async fn spawn_worker(
                     backend_kind,
                     herdr_workspace_id,
                     herdr_pane_id,
+                    herdr_core_terminal,
                 } => {
                     {
                         let external_host = current_external_host(&state).await;
                         let snapshot = {
                             let mut sessions = state.sessions.lock().await;
                             if let Some(entry) = sessions.get_mut(&session_id_for_task) {
-                                // Zellij gets a web URL from Ready; Herdr v1
-                                // must NOT (card latch uses herdr ids).
+                                // Zellij gets a web URL from Ready; Herdr/HerdrCore
+                                // must NOT (card latch uses mux ids).
                                 crate::backend::apply_ready_identity(
                                     entry,
                                     backend_kind,
                                     herdr_workspace_id.clone(),
                                     herdr_pane_id.clone(),
+                                    herdr_core_terminal.clone(),
                                     (backend_kind == BackendKind::Zellij).then(|| {
                                         terminal_base_url(
                                             &external_host,
@@ -351,6 +353,13 @@ pub(crate) async fn spawn_worker(
                     options,
                     multi_select,
                 } => {
+                    if ask::has_pending_ask_for_session(&state, &session_id_for_task).await {
+                        tracing::debug!(
+                            session_id = %session_id_for_task,
+                            "suppressing L2 TuiPrompt card while L1 AskCard is active"
+                        );
+                        continue;
+                    }
                     let snapshot = {
                         let sessions = state.sessions.lock().await;
                         sessions.get(&session_id_for_task).cloned()
@@ -852,7 +861,6 @@ async fn worker_event_is_current(
 
 pub(crate) fn build_init_from_session(
     session: &Session,
-    config: &Config,
     bots: &HashMap<String, BotConfig>,
 ) -> Result<InitConfig> {
     let lark_app_secret = bots
@@ -865,6 +873,7 @@ pub(crate) fn build_init_from_session(
         herdr_session: session.herdr_session.clone(),
         herdr_workspace_id: session.herdr_workspace_id.clone(),
         herdr_pane_id: session.herdr_pane_id.clone(),
+        herdr_core_terminal: session.herdr_core_terminal.clone(),
         title: session.title.clone(),
         chat_id: session.chat_id.clone(),
         root_message_id: session.root_message_id.clone(),
@@ -891,7 +900,6 @@ pub(crate) fn build_init_from_session(
         owner_open_id: session.owner_open_id.clone(),
         adopted_from: session.adopted_from.clone(),
         adopt_restored_from_metadata: session.adopted_from.is_some(),
-        screen_analyzer: config.screen_analyzer.clone(),
         bot_name: session.bot_name.clone(),
         bot_open_id: session.bot_open_id.clone(),
         worker_generation: session.worker_generation,

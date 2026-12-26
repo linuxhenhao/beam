@@ -42,6 +42,7 @@ fn validate_resume_target_rejects_adopted_session() {
         zellij_pane_id: None,
         herdr_workspace_id: None,
         herdr_pane_id: None,
+        herdr_core_terminal: None,
         original_cli_pid: 123,
         session_id: None,
         cli_id: Some("codex".to_string()),

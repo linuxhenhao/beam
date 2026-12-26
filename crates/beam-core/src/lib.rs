@@ -4,6 +4,7 @@ pub mod ask;
 pub mod backend_kind;
 pub mod cli_specs;
 pub mod config;
+pub mod herdr_core;
 pub mod i18n;
 pub mod ipc;
 pub mod logging;
@@ -52,7 +53,7 @@ pub use backend_kind::BackendKind;
 pub use cli_specs::{CLI_SPECS, CliSpec, cli_spec};
 pub use config::{
     BotConfig, Config, CustomTrigger, DaemonConfig, HerdrConfig, LarkConfig, MessageQuotaConfig,
-    OncallChatBinding, QuotaEntry, ScreenAnalyzerConfig, WebConfig,
+    OncallChatBinding, QuotaEntry, WebConfig,
 };
 pub use ipc::{
     CliUsageLimitKind, CliUsageLimitState, DaemonToWorker, DisplayMode, FinalOutputKind,

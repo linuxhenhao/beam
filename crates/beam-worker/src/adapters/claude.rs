@@ -276,25 +276,34 @@ impl ClaudeState {
         if self.cursor.start_boundary().is_none() {
             self.cursor.set_start_boundary(base_byte);
         }
-        let lines: Vec<&str> = content.split('\n').collect();
-        for (index, line) in lines.iter().enumerate() {
-            if !line.is_empty() {
-                backend.send_text(line).await?;
-                tokio::time::sleep(Duration::from_millis(30)).await;
+        let confirmed = if let Some(res) = backend.send_message_atomic(content).await {
+            res?;
+            let _ = crate::adapter::confirm_submit_poll_only(|| {
+                claude_submit_seen(&self.session_jsonl, base_byte)
+            })
+            .await?;
+            true
+        } else {
+            let lines: Vec<&str> = content.split('\n').collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !line.is_empty() {
+                    backend.send_text(line).await?;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                if index < lines.len() - 1 {
+                    backend.send_text("\\").await?;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    backend.send_enter().await?;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
             }
-            if index < lines.len() - 1 {
-                backend.send_text("\\").await?;
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                backend.send_enter().await?;
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        backend.send_enter().await?;
-        let confirmed = confirm_submit_loop(backend, || {
-            claude_submit_seen(&self.session_jsonl, base_byte)
-        })
-        .await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            backend.send_enter().await?;
+            confirm_submit_loop(backend, || {
+                claude_submit_seen(&self.session_jsonl, base_byte)
+            })
+            .await?
+        };
         if confirmed {
             if let Some(context) = context {
                 push_pending_input(

@@ -49,6 +49,12 @@ pub(crate) async fn mux_target_alive(session: &Session) -> bool {
                 .map(|status| status.success())
                 .unwrap_or(false)
         }
+        BackendKind::HerdrCore => {
+            let Some(terminal) = session.herdr_core_terminal.as_deref() else {
+                return false;
+            };
+            crate::herdr_core_adopt::hc_terminal_is_live(terminal)
+        }
     }
 }
 
@@ -69,6 +75,12 @@ pub(crate) fn mux_target_alive_sync(session: &Session) -> bool {
                 .status()
                 .map(|status| status.success())
                 .unwrap_or(false)
+        }
+        BackendKind::HerdrCore => {
+            let Some(terminal) = session.herdr_core_terminal.as_deref() else {
+                return false;
+            };
+            crate::herdr_core_adopt::hc_terminal_is_live(terminal)
         }
     }
 }
@@ -93,5 +105,6 @@ pub(crate) async fn destroy_mux_if_managed(session: &Session) {
                 workspace_close(workspace_id).await;
             }
         }
+        BackendKind::HerdrCore => {}
     }
 }

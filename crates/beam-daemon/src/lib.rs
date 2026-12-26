@@ -17,6 +17,7 @@ mod external_host_watcher;
 mod final_output;
 mod grant;
 mod herdr_adopt;
+mod herdr_core_adopt;
 mod herdr_lifecycle;
 mod herdr_probe;
 mod ip_resolver;
@@ -43,6 +44,7 @@ mod terminal_proxy;
 pub mod test_hooks;
 mod trigger_log;
 mod turn_runtime;
+mod uds_server;
 mod utils;
 mod webhook_key;
 mod webhook_lifecycle;
@@ -188,6 +190,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
     }
     let listener = TcpListener::bind("127.0.0.1:7893").await?;
     let addr = listener.local_addr()?;
+    let uds_guard = uds_server::bind(paths.daemon_socket())?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let external_host = resolve_external_host(&config.web.host);
     let started_at = Utc::now();
@@ -317,7 +320,7 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         restore_candidates
     };
     for session in restore_candidates {
-        match build_init_from_session(&session, &state.config, &state.bots) {
+        match build_init_from_session(&session, &state.bots) {
             Ok(init) => {
                 if let Err(err) = spawn_worker(state.clone(), session.clone(), init).await {
                     warn!("failed to restore session {}: {}", session.session_id, err);
@@ -561,7 +564,6 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
             "web": state.config.web,
             "daemon": state.config.daemon,
             "lark": state.config.lark,
-            "screenAnalyzer": state.config.screen_analyzer,
         }))
     }
 
@@ -858,14 +860,24 @@ pub async fn run(paths: BeamPaths, options: RunOptions) -> Result<()> {
         .merge(open_routes)
         .with_state(state);
 
+    let (shutdown_broadcast_tx, shutdown_broadcast_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let _ = shutdown_rx.await;
+        let _ = shutdown_broadcast_tx.send(true);
+    });
+    let mut tcp_shutdown = shutdown_broadcast_rx.clone();
+
     info!("beam daemon listening on {}", addr);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
-        })
-        .await?;
+    let tcp_fut = axum::serve(listener, app.clone()).with_graceful_shutdown(async move {
+        let _ = tcp_shutdown.wait_for(|done| *done).await;
+    });
+    let uds_fut = uds_server::serve(uds_guard, app, shutdown_broadcast_rx);
+    let (tcp_res, uds_res) = tokio::join!(tcp_fut, uds_fut);
+    tcp_res?;
+    uds_res?;
 
     let _ = tokio::fs::remove_file(paths.runtime_state_json()).await;
+    let _ = tokio::fs::remove_file(paths.daemon_socket()).await;
     Ok(())
 }
 

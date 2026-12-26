@@ -7,6 +7,7 @@ English: [herdr-backend.en.md](herdr-backend.en.md)
 - 状态：Draft
 - 产品决策：2026-08-29 已确认开放问题 1–6，并折入正文（见 Open Questions 节）
 - 范围：在现有 `SessionBackend` 上增加 Herdr 一等后端，与 Zellij 并存；不在 v1 替换默认路径
+- 更新（2026-12）：基于 LLM 的 ScreenAnalyzer 已移除。当前 TUI 权限/选项卡片只走确定性路径：CLI hook、grok plan approval 检测、herdr / herdr-core 的 `blocked` 状态 + `worker_runtime/blocked_prompts.rs` 屏幕解析。`ScreenStatus::Analyzing` 仅为兼容保留，不再产生；下文提及 analyzer 的历史决策以本更新为准。
 
 ## Overview
 
@@ -46,7 +47,7 @@ Feishu/Lark
 - **Managed spawn**：`crates/beam-worker/src/worker_runtime/run_loop.rs` 里 `ZellijBackend::new(session_name)`；`launch.rs` 把 CLI 包成 `/usr/bin/env …` 或 Linux 上 `systemd-run --user --scope --slice=…`。zellij 用临时 KDL layout 跑这条命令（`ZellijBackend::write_runtime_files`）。
 - **Ready IPC**：worker 发送 `WorkerToDaemon::Ready { zellij_session }`。daemon（`worker_lifecycle.rs`）只打日志并设 `terminal_url` / `ScreenStatus::Starting`，**并不把 zellij session 名写入 `Session`**。之后用 `beam-{session_id[..8]}` 或 `adopted_from.zellij_session` 反推（`session_zellij_target`、`zellij_session_for_beam`）。
 - **画面**：`capture_viewport()` = `zellij action dump-screen --ansi --pane-id`（无 `--full`）。`subscribe()` 跑 `zellij subscribe --pane-id --ansi --format json`，把 `pane_update` viewport 拼成清屏+home 的 ANSI chunk，触发截图 coordinator 的 `Trigger::PaneUpdate`。这是快照模型，不是 tmux `pipe-pane` 裸字节流。
-- **状态机**：`ScreenStatus = Starting | Working | Idle | Analyzing | Limited`。`Analyzing` 来自 Beam 自己的 screen analyzer（`worker_runtime/analyzer.rs`），用来做 TUI 权限/选项卡片。`AgentAttention`（`authz|decision|blocked|help`）目前主要由 `beam send --attention` 写入，不是 multiplexer 推送。
+- **状态机**：`ScreenStatus = Starting | Working | Idle | Analyzing | Limited`。`Analyzing` 仅为兼容保留，当前不再产生；TUI 权限/选项卡片改由确定性路径（CLI hook、grok plan approval 检测、`blocked` 状态 + `worker_runtime/blocked_prompts.rs` 屏幕解析）驱动。`AgentAttention`（`authz|decision|blocked|help`）目前主要由 `beam send --attention` 写入，不是 multiplexer 推送。
 - **Web 终端**：daemon 启动本地 `zellij web`（`zellij_web.rs`，端口 `web.proxy_base_port + 1`），前面挂 Beam terminal proxy（ticket/cookie bridge、read-only anchor、160×50 resize）。worker **没有**内置 xterm.js 服务。
 - **`/adopt`**：`zellij_adopt.rs` 用 `list-sessions` + `dump-layout` + `list-panes --json` + `ps` 拼候选。zellij `list-panes` 没有 pid/cwd/command。`AdoptedFrom` 仍留着未使用的 `tmux_target`（`lark_replies.rs` 还当 fallback）。
 - **生命周期**：`kill()` 只停 subscribe、删临时 config，**不**删 zellij session。`destroy_session()` 对 managed 调 `zellij delete-session -f`，observe/adopt 是 no-op。worker 收到 `Close`/`Restart` 都走 `destroy_session()`。daemon `session_actions.rs` 有 **三处** 硬编码 `zellij delete-session -f`：close 且 `ensure_worker` 失败（约 L85）、close 在 worker wait 之后（约 L118）、restart（约 L159）。worker 意外退出 / `CliExit`（`apply_reported_cli_exit` 只清 `worker_pid`）保持 `SessionStatus::Active`，下一条消息 `ensure_worker` 再 attach。
@@ -61,7 +62,7 @@ Feishu/Lark
 
 | Beam 今天的成本 | Herdr 提供的能力 |
 | --- | --- |
-| 自研 analyzer + 轮询 dump-screen 猜 “是不是在等用户” | 原生 agent 状态；`blocked` 可直接变成飞书 attention |
+| 自己轮询 dump-screen 扫描确认/选项框 | 原生 agent 状态；`blocked` 可直接变成飞书 attention 与确定性 `TuiPrompt` |
 | `/adopt` 解析 KDL dump-layout + 按 (cliId, cwd) 对进程树 | `herdr agent list` + `pane.process_info`（shell pid、前台 pid、argv、cwd） |
 | 每话题一个 zellij server（`beam-{sid8}`），人类要一个个 attach | 一个 Herdr server，workspace 级 sidebar 汇总整群 agent |
 | `dump-screen` / subscribe 快照 | `terminal session observe` 推送 base64 ANSI；`pane read --format ansi` 拉可见屏 |
@@ -79,7 +80,7 @@ Herdr **不**包装、不替换 CLI；它拥有 CLI 的终端。这和 Beam “a
 3. Adopt session：用 `agent list` + `process_info` 发现候选，非侵入观察/驱动；`/close` 不拆用户的 workspace/pane。发现包含无 Herdr agent 检测但 argv 匹配 `CLI_SPECS` 的 pane（Q5 已确认）。
 4. 输入继续走 `SessionBackend::{send_text,send_keys,paste_text,raw_input}` → `pane send-text` / `pane send-keys`。**不**把 `agent.prompt` 当 v1 主路径。
 5. 画面：`observe` 推帧驱动 `Trigger::PaneUpdate`；`capture_viewport` 以完整可见屏为准（`pane read --source visible --format ansi`，或已验证的全帧 cache）。截图 PNG 渲染器保持现有 SGR 路径。Herdr session 的截图卡必须在 **没有** `terminal_url` 时也能 Post/Patch（card-ready 与 `terminal_url` 解耦）。
-6. 把 Herdr `blocked` 映射到 `AgentAttention { kind: "blocked" }`（默认 reason，见映射节）。**v1 禁止用 Herdr 状态写 `ScreenStatus`。** Analyzer / transcript `PromptReady` / usage-limit 分类器仍是 ScreenStatus 权威（Q4 已确认：analyzer 保持开启）。
+6. 把 Herdr `blocked` 映射到 `AgentAttention { kind: "blocked" }`（默认 reason，见映射节）。**v1 禁止用 Herdr 状态写 `ScreenStatus`。** transcript `PromptReady` / usage-limit 分类器仍是 ScreenStatus 权威；原 Q4 的 analyzer 已于 2026-12 移除，`blocked` 的 UI 交由 `blocked_prompts.rs` 确定性解析。
 7. 能力探测：binary、版本 ≥ 0.8.2、socket；**当该 session 走 Herdr 时 `herdr api schema` 强制**。探测失败则该 bot/session 不可选 Herdr，Zellij 不受影响。
 8. IPC / session 身份 multiplexer 中性化（`backend_kind` + Herdr workspace/pane/session id），Zellij 字段向后兼容。`AdoptedFrom.backend_kind` 决定 adopt worker 的 mux，不跟 daemon 默认走。
 9. `kill()` vs `destroy_session()` vs daemon 重启、以及 **死 CLI 的下一轮 `ensure_worker` 必须能把用户消息送进新进程**，写成明确状态机。
@@ -91,7 +92,7 @@ Herdr **不**包装、不替换 CLI；它拥有 CLI 的终端。这和 Beam “a
 - 复用 zellij web proxy 当 Herdr 的浏览器 UI。Herdr 没有 HTTP 终端。
 - Vendor / fork Herdr；或把 CLI 包进 Herdr 以至于 transcript / `beam send` 失效。
 - v1 用 `agent.prompt` 替代 adapter `write_input` 确认环。
-- v1 让 Herdr agent 状态成为 `ScreenStatus` 的权威，或用 Herdr `working`/`done`/`idle` 覆盖 Beam 的 Working/Idle/Analyzing（Q4 已确认：analyzer 不关）。
+- v1 让 Herdr agent 状态成为 `ScreenStatus` 的权威，或用 Herdr `working`/`done`/`idle` 覆盖 Beam 的 Working/Idle（`Analyzing` 已随 2026-12 移除 analyzer 停止产生）。
 - 在 Beam 里实现完整 Herdr TUI 或远程 SSH 客户端。
 - 每个飞书话题一个 named Herdr session（会把 agent 藏出默认 sidebar）。`Session.herdr_session` 预留字段做逃逸舱，v1 默认仍是共享 default session。
 - 修改 adapter 注册表或 transcript 格式。
@@ -434,19 +435,19 @@ Herdr 状态（官方文档）：
 
 **Headless 陷阱（必须处理，不能假装没有）：** 把 tab 标成 seen 的是聚焦该 tab，或 `pane focus` / `agent focus`。**经 CLI 读取不会标 seen。** Beam worker 是无头的，所以后台转完的 agent 会一直停在 `done`，几乎不会变成 `idle`，除非有人类 Herdr TUI 在看，或我们去 focus（那会抢人类焦点——v1 禁止）。
 
-因此 v1 **不要**用 Herdr 当 `ScreenStatus` 权威，也 **不要**把 `agent.wait` 默认的 `idle|done|blocked` 当成 “这一轮结束”。最终回复权威仍是 transcript `poll()`。今天 Idle 来自 transcript `PromptReady`，Working/Analyzing 来自截图循环 + analyzer（`run_loop.rs`）。用 Herdr `done`/`idle` 去写 Idle，会在 transcript 回合结束前闪烁，并和 `Analyzing` 打架。
+因此 v1 **不要**用 Herdr 当 `ScreenStatus` 权威，也 **不要**把 `agent.wait` 默认的 `idle|done|blocked` 当成 “这一轮结束”。最终回复权威仍是 transcript `poll()`。今天 Idle 来自 transcript `PromptReady`，Working 来自截图循环；`Analyzing` 已于 2026-12 移除 analyzer 后停止产生。用 Herdr `done`/`idle` 去写 Idle，会在 transcript 回合结束前闪烁。
 
 `map_herdr_agent_state` 在 v1 **只返回副作用**，不返回 `ScreenStatus`：
 
 | Herdr | 写 `ScreenStatus`？ | 副作用 |
 | --- | --- | --- |
 | `working` | **否** | 无（不自动清 attention；今天是入站用户消息才清） |
-| `blocked` | **否** | `AgentAttention { kind: "blocked", reason }`。reason = Herdr message（trim），空则 **`"herdr agent blocked"`**；再 `normalize_attention_reason` 截到 500 字符。`set_session_attention` 拒绝空 reason，必须有默认值。可选催截图。Analyzer 若扫到选项，照常 `TuiPrompt` |
+| `blocked` | **否** | `AgentAttention { kind: "blocked", reason }`。reason = Herdr message（trim），空则 **`"herdr agent blocked"`**；再 `normalize_attention_reason` 截到 500 字符。`set_session_attention` 拒绝空 reason，必须有默认值。同时用 `worker_runtime/blocked_prompts.rs` 确定性解析当前屏幕并发 `TuiPrompt`（解析不到时给通用 Allow/Deny 选项） |
 | `done` | **否** | 无。不要当成飞书 Idle |
-| `idle` | **否** | 无。**Herdr 对已知 agent 的未识别提问会 idle-fallback**（`default_known_agent_idle_fallback`）。`idle` ≠ 「没在等用户」。Analyzer 必须继续抓这些 UI |
+| `idle` | **否** | 无。**Herdr 对已知 agent 的未识别提问会 idle-fallback**（`default_known_agent_idle_fallback`）。`idle` ≠ 「没在等用户」；未识别提问不再有 LLM analyzer 兜底，需要依赖 CLI hook 或 `blocked` 检测 |
 | `unknown` | **否** | 无 |
 
-**产品已确认（Q4）：Beam 自己的 analyzer 保持开启、不关；Herdr 状态永远只是副作用来源，`ScreenStatus` 权威不变。**
+**更新（2026-12）：基于 LLM 的 analyzer 已移除；Herdr 状态永远只是副作用来源，`ScreenStatus` 权威不变。`blocked` 的 UI 由 `blocked_prompts.rs` 确定性解析。**
 
 `Limited` 仍只来自 Beam 的 usage-limit 分类器。
 
@@ -844,7 +845,7 @@ Feature flag 是 `daemon.backend` + 可选 `BotConfig.backend`，不另外做运
 1. **新安装的默认后端 → 保持 Zellij（agree）。** 现有部署不变；新安装也不静默默认 herdr。`beam setup` 在 herdr 探测成功后才询问，用户明确选择才会写 herdr（见「能力探测与 setup」、Rollout、PR5）。
 2. **共享 server + 每 session workspace vs named session → 共享 server。** v1 默认共享 Herdr server + 每 Beam session 一个 workspace；`Session.herdr_session` / `HerdrConfig.session` 保留为逃逸舱，不是 v1 默认（见「拓扑」、Alternatives C、Key Decisions 3）。
 3. **Web 终端 v1 → 推迟（agree）。** v1 不做 xterm.js；PR6 是单独设计/PR，在 v1 成功标准之外（见「Web 终端」、PR6）。
-4. **是否完全关掉 analyzer → 不关，继续用 Beam 自己的 analyzer。** Herdr agent 状态只驱动副作用，永不写 `ScreenStatus`；TUI 选项与 idle-fallback 提问仍由 analyzer 抓（见「Agent 状态 → ScreenStatus / AgentAttention」、Non-Goals、PR4）。
+4. **是否完全关掉 analyzer →（2026-12 更新）已移除基于 LLM 的 analyzer。** Herdr agent 状态只驱动副作用，永不写 `ScreenStatus`；TUI 选项改由 CLI hook、grok plan approval 检测和 `blocked` 状态下的 `blocked_prompts.rs` 解析（见「Agent 状态 → ScreenStatus / AgentAttention」、Non-Goals、PR4）。
 5. **adopt 是否包含无 agent 检测但 argv 匹配 `CLI_SPECS` 的 pane → 包含。** 即使没有 Herdr agent 检测，argv 匹配 `CLI_SPECS` 的 pane 也进候选（见「/adopt」发现规则、Key Decisions 15）。
 6. **卡片无 web 终端时是否显示 “用 herdr attach” 帮助 → 显示。** 无 web 终端时卡片展示 herdr attach 帮助文案（文案与 i18n 在 PR5）；v1 最低要求仍是不发打到 zellij web 的按钮（见「Card-ready」、PR5）。
 
@@ -906,7 +907,7 @@ stderr 服务器错误退出 1；用法错误退出 2。未知子命令退出 2�
 6. **在 pane 里跑真实 launch spec（env / systemd-run + `cli_bin`），不用 `agent.start --kind`。** 必须遵守用户的 `cli_bin` / `cli_args` / cgroup slice。
 7. **`kill()` detach（停 observe）；`destroy_session()` 只在 `/close`（以及拆 mux 的 `/restart`）时拆 managed 终端。** Adopt 永不关用户的 workspace。`workspace close` 是否杀进程是 **PR2 实现门闩**（force flag；不够则 `pane close`/信号），未锁住不得宣称对等 `zellij delete-session -f`。
 8. **把 Herdr workspace/pane/session id 持久化到 `Session`。** Zellij 能从 `sid8` 派生名字所以 Ready 以前可以只打日志；Herdr public id 不行。Ready 字段名仍是 `zellij_session`（Herdr 时填 label），没有 `mux_session`。
-9. **Herdr agent 状态只产生副作用（`blocked` → `AgentAttention`），v1 不写 `ScreenStatus`（Q4 已确认：analyzer 保持开启）。** 独立 IPC `MuxAgentState`。idle-fallback ≠ 没在等用户。默认 reason `"herdr agent blocked"`。Transcript / analyzer 仍是回合与 TUI 权威。
+9. **Herdr agent 状态只产生副作用（`blocked` → `AgentAttention`），v1 不写 `ScreenStatus`（2026-12 更新：LLM analyzer 已移除）。** 独立 IPC `MuxAgentState`。idle-fallback ≠ 没在等用户。默认 reason `"herdr agent blocked"`。Transcript 仍是回合权威；`blocked` 的 TUI 提示由 `blocked_prompts.rs` 确定性解析。
 10. **v1 画面：observe 做变更信号，`pane read --format ansi` 做权威 viewport。** 在夹住帧合同之前，不假设 observe 帧是全屏。
 11. **v1 不做 Herdr 的 web 终端（Q3 已确认：推迟），并且 card-ready 必须与 `terminal_url` 解耦。** 没有 zellij-web 等价物。截图卡靠 `session_card_ready`（Herdr ids），同一 PR 里停写 Herdr `terminal_url`、藏 zellij 终端按钮、proxy 忽略 herdr session。无 web 终端时 Herdr 卡片展示 `herdr attach` 帮助文案（Q6 已确认 = 显示）。**v1 daemon 仍要求 zellij web 才能启动**，除非 PR5 `web.zellij_web = false`。
 12. **依赖已安装的 `herdr` ≥ 0.8.2；Herdr 路径上 schema 探测强制。** 不 vendor。PR1 提交 JSON fixture + fake shim。setup 选 herdr 失败必须干净并给出安装说明。
@@ -982,7 +983,7 @@ stderr 服务器错误退出 1；用法错误退出 2。未知子命令退出 2�
   - `worker_lifecycle.rs` + `final_output/attention.rs`；默认 reason `"herdr agent blocked"`
   - `map_herdr_agent_state` 单测：只副作用；idle-fallback 不写 ScreenStatus
 - **依赖：** PR2
-- **说明：** 可与 PR3 并行。不要删除 analyzer（Q4 已确认：保持开启）。不要用 `agent.wait` 当回合完成。禁止 `pane focus`。不要把 mux 状态塞进 `ScreenUpdate`。
+- **说明：** 可与 PR3 并行。2026-12 起 analyzer 已移除，`blocked` 直接触发确定性 `blocked_prompts.rs` 解析并发 `TuiPrompt`。不要用 `agent.wait` 当回合完成。禁止 `pane focus`。不要把 mux 状态塞进 `ScreenUpdate`。
 
 ### PR5 — setup、bot 覆盖 UX、可选跳过 zellij web
 

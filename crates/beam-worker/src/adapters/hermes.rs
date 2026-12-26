@@ -250,14 +250,23 @@ impl HermesState {
         let db_path = hermes_state_db_path();
         let base_offset = current_hermes_state_offset(&db_path)?;
 
-        backend.send_text(content).await?;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        backend.send_enter().await?;
+        let confirmed = if let Some(res) = backend.send_message_atomic(content).await {
+            res?;
+            let _ = crate::adapter::confirm_submit_poll_only(|| {
+                hermes_submit_confirmed(&db_path, base_offset, content)
+            })
+            .await?;
+            true
+        } else {
+            backend.send_text(content).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            backend.send_enter().await?;
 
-        let confirmed = confirm_submit_loop(backend, || {
-            hermes_submit_confirmed(&db_path, base_offset, content)
-        })
-        .await?;
+            confirm_submit_loop(backend, || {
+                hermes_submit_confirmed(&db_path, base_offset, content)
+            })
+            .await?
+        };
 
         if confirmed {
             let cli_session_id = latest_hermes_session_id(&db_path)?;

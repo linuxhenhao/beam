@@ -8,13 +8,11 @@ pub(crate) use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 pub(crate) use anyhow::{Context, Result};
 pub(crate) use beam_core::{
     BeamPaths, CliUsageLimitKind, CliUsageLimitState, DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS,
-    DaemonToWorker, DisplayMode, InitConfig, ScreenAnalyzerConfig, ScreenStatus, TermActionKey,
-    TranscriptChoice, TuiPromptOption, WorkerToDaemon,
+    DaemonToWorker, DisplayMode, InitConfig, ScreenStatus, TermActionKey, TranscriptChoice,
+    WorkerToDaemon,
 };
 pub(crate) use image::{ColorType, ImageBuffer, ImageEncoder, Rgba, codecs::png::PngEncoder};
 pub(crate) use reqwest::multipart::{Form, Part};
-pub(crate) use reqwest::{Client, header::HeaderMap};
-pub(crate) use serde::Deserialize;
 pub(crate) use sha2::{Digest, Sha256};
 pub(crate) use tokio::io::AsyncWriteExt;
 pub(crate) use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
@@ -30,7 +28,7 @@ pub(crate) use crate::adapter::{TUI_READY_TIMEOUT, wait_for_ready};
 pub(crate) use crate::backend::{SessionBackend, SpawnOpts};
 pub(crate) use beam_core::cli_specs::ReadyProbe;
 
-mod analyzer;
+mod blocked_prompts;
 mod coordinator;
 mod coordinator_runtime;
 mod embedded_font;
@@ -40,16 +38,18 @@ mod ipc;
 mod launch;
 #[cfg(test)]
 mod launch_live;
+mod prompt_runtime;
 mod run_loop;
 mod screenshot;
 pub(crate) mod screenshot_ansi;
 mod tui;
 
-pub(crate) use analyzer::*;
+pub(crate) use blocked_prompts::detect_blocked_prompt;
 pub(crate) use coordinator::*;
 pub(crate) use coordinator_runtime::coordinator_loop;
 pub(crate) use final_output_forward::*;
 pub(crate) use ipc::{send_message, set_worker_generation};
+pub(crate) use prompt_runtime::*;
 #[cfg(test)]
 pub(crate) use run_loop::maybe_inject_term;
 pub use run_loop::run;

@@ -12,6 +12,7 @@ pub enum BackendKind {
     #[default]
     Zellij,
     Herdr,
+    HerdrCore,
 }
 
 impl BackendKind {
@@ -19,6 +20,7 @@ impl BackendKind {
         match self {
             BackendKind::Zellij => "zellij",
             BackendKind::Herdr => "herdr",
+            BackendKind::HerdrCore => "herdr_core",
         }
     }
 }

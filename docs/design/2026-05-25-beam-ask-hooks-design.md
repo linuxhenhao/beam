@@ -147,20 +147,29 @@ hook 客户端运行在 CLI 子进程里，自动继承 worker 注入的 `BEAM_S
 | 阶段 | 内容 | 出口 |
 | --- | --- | --- |
 | 本期 | directive 三家（Claude / Codex / OpenCode）端到端 hook 接管 + 退役 ASK_SKILL | dogfood 验证：三家原生提问能自动到飞书、点选后答案正确回填、CLI 继续 |
-| 后续 | 终端原生那批：hook 取问题 + 复用现有 `tui_keys`/截屏链路回传，并与 ScreenAnalyzer 去重防双重弹卡 | 单独立项、单独验 |
+| 后续 | 终端原生那批：hook 取问题 + 复用现有 `tui_keys`/截屏链路回传 | 单独立项、单独验 |
 
 ## 9. 错误处理与降级（关键）
 
 hook 客户端必须保证：**任何异常都不能让 agent 永久阻塞**。
 
-- daemon 不可达 / 无 approver / 超时 / 解析失败 → hook 客户端输出"放行/无操作"directive，让 CLI 回退到它**原生的**提问交互（即用户在终端自己答），而不是挂死。
+- daemon 不可达 / 无 approver / 超时 / 解析失败 → hook 客户端输出对应 CLI 的"放行/无操作"或显式询问 directive，让 CLI 回退到它**原生的**提问交互（即用户在终端自己答），而不是挂死。对于 Antigravity `PreToolUse` 的 `run_command` 权限场景，默认缺省 decision 会放行，因此异常路径必须显式返回 `{"decision":"ask"}`，不能返回 `{}`。
 - 这等价于"hook 接管失败时，优雅退回到没有 beam 接管的原状"。
 - 各 CLI 的"无操作 directive"形状需实测确认（通常是不带 decision 的空 `hookSpecificOutput` 或允许放行）。
 
-## 10. 与现有截屏路（ScreenAnalyzer）的关系
+## 10. 与截屏路的关系（ScreenAnalyzer 已移除）
 
-- directive 三家：hook 接管后，这三家的 askUserQuestion 不应再被 ScreenAnalyzer 当 TUI prompt 二次弹卡。需确认/处理去重（hook 命中的会话对该工具的截屏弹卡做抑制）。
-- 终端原生那批本期不接 hook，截屏路维持现状。
+- 基于 LLM 的 ScreenAnalyzer 已于 2026-12 移除（不允许依赖 LLM）。终端原生提问只走确定性路径：CLI hook、grok plan approval 检测、herdr / herdr-core 后端的 `blocked` 状态 + `worker_runtime/blocked_prompts.rs` 屏幕解析。
+- 因此不再存在 "hook 卡 + 截屏卡" 双重弹卡问题。
+
+## 10.1 Antigravity（agy）插件
+
+- 插件资源内嵌于 `crates/beam-cli/assets/antigravity/{plugin.json,hooks.json}`，安装到 `~/.gemini/config/plugins/beam-bridge/`。
+- `PreToolUse` 匹配 `ask_question` 与 `run_command`（两个独立 matcher 组）。
+- `ask_question`：飞书作答后以 `deny` + reason（携带答案）回给模型。
+- `run_command`：仅当参数 `BypassSandbox: true`（agy 唯一会弹交互确认框的情形）时发飞书 Allow/Deny 卡片，映射为 `{"decision":"allow"}` / `{"decision":"deny"}`；沙箱内命令及其他工具一律 `{}` 放行，避免每条命令都要飞书确认。
+- 降级：`run_command` 权限场景在 session 解析失败、daemon 不可达、ask 失败/超时时返回 `{"decision":"ask"}` 回退到终端原生确认（同时保留本地 Always Allow 缓存）；hook 超时配置为 3900s，大于 1h 的 ask 超时，避免 agy 先超时 fail-open。
+- 安装时机：`beam setup`、`beam hook install`，以及每次 daemon 启动（`beam start` / `beam restart` / 自启）自动执行；写入幂等（`write_if_changed`），失败只记 warning、不阻塞启动。
 
 ## 11. 测试策略
 

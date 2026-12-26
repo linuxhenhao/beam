@@ -271,6 +271,13 @@ pub(crate) async fn try_ticket_login(
                     pane_id,
                 }
             }
+            BackendKind::HerdrCore => {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    "herdr-core web terminal is not supported",
+                )
+                    .into_response());
+            }
         };
         (permission, upstream)
     } else {

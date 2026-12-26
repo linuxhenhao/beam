@@ -78,7 +78,6 @@ Config
 │   ├── bind_host / bind_port
 │   ├── backend_type: Tmux | Zellij | Pty
 │   ├── working_dirs
-│   └── screen_analyzer
 ├── BotConfig         # 每个机器人的配置
 │   ├── lark_app_id / lark_app_secret
 │   ├── cli_id / cli_bin / cli_args / cgroup_slice

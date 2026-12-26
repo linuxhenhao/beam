@@ -891,7 +891,14 @@ mod tests {
         session.stream_card_nonce = Some("nonce_adopt".to_string());
         // Exactly what the worker reported before the fix: an observe-only
         // adopted session has no managed handle, so Ready carried no ids.
-        crate::backend::apply_ready_identity(&mut session, BackendKind::Herdr, None, None, None);
+        crate::backend::apply_ready_identity(
+            &mut session,
+            BackendKind::Herdr,
+            None,
+            None,
+            None,
+            None,
+        );
         assert_eq!(
             session.herdr_pane_id.as_deref(),
             Some("w8:p1"),
