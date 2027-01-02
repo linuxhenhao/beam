@@ -158,7 +158,7 @@ pub const CLI_SPECS: &[CliSpec] = &[
         adopt_command_patterns: &[],
         supports_resume: true,
         passes_initial_prompt_via_args: false,
-        ready_probe: ReadyProbe::Text(&["Welcome"]),
+        ready_probe: ReadyProbe::PromptLine,
         inject_term_xterm: false,
     },
     CliSpec {
@@ -274,7 +274,7 @@ mod tests {
                 ("traex", ReadyProbe::PromptLine),
                 ("coco", ReadyProbe::Text(&["Welcome"])),
                 ("hermes", ReadyProbe::Text(&["Welcome"])),
-                ("antigravity", ReadyProbe::Text(&["Welcome"])),
+                ("antigravity", ReadyProbe::PromptLine),
                 ("kimi", ReadyProbe::Text(&["Welcome to Kimi Code"])),
                 ("grok", ReadyProbe::Text(&["Grok"])),
             ]

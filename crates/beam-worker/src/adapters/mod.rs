@@ -91,12 +91,33 @@ mod tests {
         assert_eq!(ready_probe("claude-code"), ReadyProbe::Text(&["Welcome"]));
         assert_eq!(ready_probe("coco"), ReadyProbe::Text(&["Welcome"]));
         assert_eq!(ready_probe("hermes"), ReadyProbe::Text(&["Welcome"]));
-        assert_eq!(ready_probe("antigravity"), ReadyProbe::Text(&["Welcome"]));
+        assert_eq!(ready_probe("antigravity"), ReadyProbe::PromptLine);
         assert_eq!(ready_probe("grok"), ReadyProbe::Text(&["Grok"]));
         assert_eq!(ready_probe("codex"), ReadyProbe::PromptLine);
         assert_eq!(ready_probe("traex"), ReadyProbe::PromptLine);
         assert_eq!(ready_probe("gemini"), ReadyProbe::None);
         assert_eq!(ready_probe("unknown-cli"), ReadyProbe::None);
+    }
+
+    /// Screen rows captured from a live Antigravity CLI 1.6.4 start-up: the
+    /// UI has no "Welcome" banner, only its bare `>` composer above the
+    /// shortcut/model footer, so the ready probe must accept that composer.
+    #[test]
+    fn antigravity_ready_probe_accepts_composer_above_footer() {
+        let screen = concat!(
+            "huangyu@yunas:~$ agy --dangerously-skip-permissions\n",
+            " Antigravity CLI 1.6.4\n",
+            " diwang90@gmail.com (Google AI Pro)\n",
+            " Gemini Neon (High)\n",
+            "────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────\n",
+            "? for shortcuts                                    auto · Gemini Neon · high\n",
+        );
+        assert!(
+            crate::adapter::probe_matches(screen, ready_probe("antigravity")),
+            "antigravity composer should satisfy the ready gate"
+        );
     }
 
     #[test]
